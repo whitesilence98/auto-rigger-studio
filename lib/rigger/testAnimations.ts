@@ -29,7 +29,7 @@ export { getGlbAnimationDuration, preloadGlbAnimations };
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type TestAnimationMode = 'tpose' | 'idle' | 'walk' | 'run';
+export type TestAnimationMode = 'tpose' | 'idle' | 'walk' | 'run' | 'greeting' | 'jump' | 'wave' | 'clap' | 'photo';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -206,6 +206,17 @@ export function driveTestAnimation<TName extends string = RigBoneName>(
   }
 
   // ── Idle: relaxed pose-relative arms + gentle breathing ─────────────────
+  // VRMA mocap clips only; hold rest pose while loading
+  // instead of falling through to the walk/run gait below.
+  if (mode === 'greeting' || mode === 'jump' || mode === 'wave' || mode === 'clap') {
+    for (const [name] of restQuats) {
+      const bone = boneMap.get(name);
+      const rest = restQuats.get(name);
+      if (bone && rest) bone.quaternion.copy(rest);
+    }
+    return;
+  }
+
   if (mode === 'idle') {
     const breath = Math.sin(t * 1.4);
     const sway = Math.sin(t * 0.7);

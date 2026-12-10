@@ -9,12 +9,20 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three-stdlib';
 
-export type GlbLocomotionId = 'idle' | 'walk' | 'run';
+export type GlbLocomotionId = 'idle' | 'walk' | 'run' | 'greeting' | 'jump' | 'wave' | 'clap';
 
+// 'greeting' (`idle_loop.vrma`, pixiv/ChatVRM) and 'jump'/'wave'/'clap'
+// (`Jump.vrma`/`Goodbye.vrma`/`Clapping.vrma`, tk256ailab/vrm-viewer) are real
+// VRMA motion clips. A `.vrma` file is a GLB with a `VRMC_vrm_animation`
+// extension, loaded via the same GLTFLoader + bakeSourceClip() path.
 export const GLB_ANIMATION_URLS: Record<GlbLocomotionId, string> = {
   idle: '/assets/animations/idle.glb',
   walk: '/assets/animations/walk.glb',
   run: '/assets/animations/run.glb',
+  greeting: '/assets/animations/greeting.vrma',
+  jump: '/assets/animations/jump.vrma',
+  wave: '/assets/animations/wave.vrma',
+  clap: '/assets/animations/clap.vrma',
 };
 
 const SAMPLE_FPS = 30;
@@ -110,9 +118,47 @@ function collectNodesByName(root: THREE.Object3D): Map<string, THREE.Object3D> {
   return map;
 }
 
-function bakeSourceClip(id: GlbLocomotionId, scene: THREE.Object3D, clip: THREE.AnimationClip): BakedGlbClip {
+/**
+ * VRMA files (`VRMC_vrm_animation` extension) often use mocap-style raw node
+ * names (e.g. `l_up_arm`, `torso_3`) that don't match our VRM bone names.
+ * The extension's `humanoid.humanBones` maps VRM bone name -> glTF node
+ * index, so resolve nodes through that when present instead of by name.
+ */
+function collectNodesByVrmHumanBones(gltf: {
+  parser?: { json?: unknown; associations?: Map<THREE.Object3D, { nodes?: number }> };
+  scene: THREE.Object3D;
+}): Map<string, THREE.Object3D> | null {
+  const json = gltf.parser?.json as
+    | { extensions?: { VRMC_vrm_animation?: { humanoid?: { humanBones?: Record<string, { node: number }> } } } }
+    | undefined;
+  const humanBones = json?.extensions?.VRMC_vrm_animation?.humanoid?.humanBones;
+  const associations = gltf.parser?.associations;
+  if (!humanBones || !associations) return null;
+
+  const indexToObject = new Map<number, THREE.Object3D>();
+  gltf.scene.traverse((obj) => {
+    const nodeIndex = associations.get(obj)?.nodes;
+    if (nodeIndex !== undefined && !indexToObject.has(nodeIndex)) {
+      indexToObject.set(nodeIndex, obj);
+    }
+  });
+
+  const map = new Map<string, THREE.Object3D>();
+  for (const [boneName, info] of Object.entries(humanBones)) {
+    const obj = indexToObject.get(info.node);
+    if (obj) map.set(boneName, obj);
+  }
+  return map.size > 0 ? map : null;
+}
+
+function bakeSourceClip(
+  id: GlbLocomotionId,
+  gltf: { parser?: { json?: unknown; associations?: Map<THREE.Object3D, { nodes?: number }> }; scene: THREE.Object3D },
+  clip: THREE.AnimationClip,
+): BakedGlbClip {
+  const scene = gltf.scene;
   scene.updateMatrixWorld(true);
-  const nodes = collectNodesByName(scene);
+  const nodes = collectNodesByVrmHumanBones(gltf) ?? collectNodesByName(scene);
 
   const srcRestWorldQuat: Record<string, THREE.Quaternion> = {};
   const srcRestWorldPos: Record<string, THREE.Vector3> = {};
@@ -220,7 +266,7 @@ export async function loadGlbAnimation(id: GlbLocomotionId): Promise<BakedGlbCli
       const gltf = await getLoader().loadAsync(GLB_ANIMATION_URLS[id]);
       const clip = gltf.animations[0];
       if (!clip || !gltf.scene) return null;
-      const baked = bakeSourceClip(id, gltf.scene, clip);
+      const baked = bakeSourceClip(id, gltf, clip);
       bakedCache.set(id, baked);
       return baked;
     } catch (err) {
@@ -233,12 +279,16 @@ export async function loadGlbAnimation(id: GlbLocomotionId): Promise<BakedGlbCli
   return promise;
 }
 
-/** Preloads all 3 Blender locomotion GLBs (`idle`, `walk`, `run`). */
+/** Preloads all locomotion & VRMA clips. */
 export function preloadGlbAnimations(): Promise<(BakedGlbClip | null)[]> {
   return Promise.all([
     loadGlbAnimation('idle'),
     loadGlbAnimation('walk'),
     loadGlbAnimation('run'),
+    loadGlbAnimation('greeting'),
+    loadGlbAnimation('jump'),
+    loadGlbAnimation('wave'),
+    loadGlbAnimation('clap'),
   ]);
 }
 

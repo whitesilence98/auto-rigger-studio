@@ -10,6 +10,7 @@
     "check:rigger": "node scripts/check_rigger_landmarks.cjs"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^1.3.0",
     "@react-three/drei": "10.7.9",
     "@react-three/fiber": "9.8.2",
     "next": "16.4.6",

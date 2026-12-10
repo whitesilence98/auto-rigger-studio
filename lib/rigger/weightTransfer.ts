@@ -854,6 +854,69 @@ export function buildWeightHeatmapColors(
   return colors;
 }
 
+/**
+ * Blender-style single-bone weight heatmap:
+ * 0.0 (deep blue) → 0.25 (cyan) → 0.50 (green) → 0.75 (yellow) → 1.0 (red).
+ */
+export function buildBoneWeightHeatmapColors(
+  result: Pick<WeightTransferResult, 'skinIndex' | 'skinWeight' | 'vertexCount'>,
+  targetBoneIndex: number,
+): Float32Array {
+  const colors = new Float32Array(result.vertexCount * 3);
+
+  for (let vi = 0; vi < result.vertexCount; vi++) {
+    const base = vi * 4;
+    let w = 0;
+    for (let s = 0; s < 4; s++) {
+      if (result.skinIndex[base + s] === targetBoneIndex) {
+        w += result.skinWeight[base + s] ?? 0;
+      }
+    }
+    w = Math.max(0, Math.min(1, w));
+
+    let r = 0;
+    let g = 0;
+    let b = 0;
+
+    if (w < 0.002) {
+      // Zero influence — dark slate-blue base
+      r = 0.08;
+      g = 0.14;
+      b = 0.36;
+    } else if (w < 0.25) {
+      // Blue → Cyan
+      const t = w / 0.25;
+      r = 0.06;
+      g = 0.22 + t * 0.65;
+      b = 0.85 + t * 0.1;
+    } else if (w < 0.5) {
+      // Cyan → Green
+      const t = (w - 0.25) / 0.25;
+      r = 0.06 + t * 0.1;
+      g = 0.87;
+      b = 0.95 - t * 0.72;
+    } else if (w < 0.75) {
+      // Green → Yellow
+      const t = (w - 0.5) / 0.25;
+      r = 0.16 + t * 0.82;
+      g = 0.87 - t * 0.04;
+      b = 0.23 - t * 0.15;
+    } else {
+      // Yellow → Red
+      const t = (w - 0.75) / 0.25;
+      r = 0.98;
+      g = 0.83 - t * 0.68;
+      b = 0.08;
+    }
+
+    colors[vi * 3 + 0] = r;
+    colors[vi * 3 + 1] = g;
+    colors[vi * 3 + 2] = b;
+  }
+
+  return colors;
+}
+
 function hslToRgb(h: number, s: number, l: number): [number, number, number] {
   const c = (1 - Math.abs(2 * l - 1)) * s;
   const x = c * (1 - Math.abs(((h / 60) % 2) - 1));

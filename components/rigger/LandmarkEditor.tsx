@@ -1,13 +1,19 @@
 'use client';
 
 import * as THREE from 'three';
-import { useMemo, useRef, useState, useCallback, useEffect } from 'react';
+import { memo, useMemo, useRef, useState, useCallback, useEffect } from 'react';
 import { Html, Line } from '@react-three/drei';
 import { useThree, useFrame, type ThreeEvent } from '@react-three/fiber';
 import { useRiggerStore, MIRROR_PAIR } from '@/lib/rigger/store';
 import { fitSkeletonToLandmarks } from '@/lib/rigger/templateFitter';
-import type { LandmarkId, LandmarkMap, RigBoneName } from '@/lib/rigger/vrmSkeleton';
-import { RIG_BONE_BY_NAME, getLandmarkIdsForPreset } from '@/lib/rigger/vrmSkeleton';
+import { SkeletonOverlay } from '@/components/rigger/SkeletonOverlay';
+import type { LandmarkId, LandmarkMap } from '@/lib/rigger/vrmSkeleton';
+import { getActiveLandmarkIds } from '@/lib/rigger/vrmSkeleton';
+import type { LoupeState } from '@/components/rigger/MagnifierLoupe';
+import { raycastVolumeCenter } from '@/lib/rigger/raycastVolume';
+
+const LOUPE_HOLD_MS = 200;
+const PRECISION_SENSITIVITY = 0.35;
 
 export interface OrbitControlsLike {
   enabled: boolean;
@@ -18,32 +24,32 @@ export interface OrbitControlsLike {
 // ── Landmark metadata ────────────────────────────────────────────────────────
 
 export const LANDMARK_META: Record<LandmarkId, { label: string; emoji: string; color: string }> = {
-  headTop:       { label: 'Crown',       emoji: '👑', color: '#FFD700' },
-  chin:          { label: 'Chin',        emoji: '🔵', color: '#C084FC' },
-  neckBase:      { label: 'Neck Base',   emoji: '🔵', color: '#FFA500' },
-  leftShoulder:  { label: 'L. Shoulder', emoji: '🔵', color: '#00BFFF' },
-  rightShoulder: { label: 'R. Shoulder', emoji: '🔵', color: '#FF6347' },
-  leftElbow:     { label: 'L. Elbow',    emoji: '🔵', color: '#60A5FA' },
-  rightElbow:    { label: 'R. Elbow',    emoji: '🔵', color: '#FB923C' },
-  leftWrist:     { label: 'L. Wrist',    emoji: '🔵', color: '#2DD4BF' },
-  rightWrist:    { label: 'R. Wrist',    emoji: '🔵', color: '#FBBF24' },
-  leftHip:       { label: 'L. Hip',      emoji: '🔵', color: '#32CD32' },
-  rightHip:      { label: 'R. Hip',      emoji: '🔵', color: '#FF69B4' },
-  groin:         { label: 'Groin',       emoji: '🔵', color: '#22D3EE' },
-  leftKnee:      { label: 'L. Knee',     emoji: '🔵', color: '#A3E635' },
-  rightKnee:     { label: 'R. Knee',     emoji: '🔵', color: '#E879F9' },
-  leftAnkle:     { label: 'L. Ankle',    emoji: '🔵', color: '#00FA9A' },
-  rightAnkle:    { label: 'R. Ankle',    emoji: '🔵', color: '#FF4500' },
+  headTop:       { label: 'Crown',       emoji: '👑', color: '#E838F5' },
+  chin:          { label: 'Chin',        emoji: '🔵', color: '#F0ABFC' },
+  neckBase:      { label: 'Neck Base',   emoji: '🔵', color: '#D946EF' },
+  leftShoulder:  { label: 'L. Shoulder', emoji: '🔵', color: '#F97316' },
+  rightShoulder: { label: 'R. Shoulder', emoji: '🔵', color: '#F97316' },
+  leftElbow:     { label: 'L. Elbow',    emoji: '🔵', color: '#FACC15' },
+  rightElbow:    { label: 'R. Elbow',    emoji: '🔵', color: '#FACC15' },
+  leftWrist:     { label: 'L. Wrist',    emoji: '🔵', color: '#22C55E' },
+  rightWrist:    { label: 'R. Wrist',    emoji: '🔵', color: '#22C55E' },
+  leftHip:       { label: 'L. Hip',      emoji: '🔵', color: '#14B8A6' },
+  rightHip:      { label: 'R. Hip',      emoji: '🔵', color: '#14B8A6' },
+  groin:         { label: 'Groin',       emoji: '🔵', color: '#38BDF8' },
+  leftKnee:      { label: 'L. Knee',     emoji: '🔵', color: '#3B82F6' },
+  rightKnee:     { label: 'R. Knee',     emoji: '🔵', color: '#3B82F6' },
+  leftAnkle:     { label: 'L. Ankle',    emoji: '🔵', color: '#8B5CF6' },
+  rightAnkle:    { label: 'R. Ankle',    emoji: '🔵', color: '#8B5CF6' },
 };
 
 export { MIRROR_PAIR };
 
 const REGION_COLORS: Record<string, string> = {
-  spine: '#ffffff', head: '#ffd700',
-  leftArm: '#00bfff', rightArm: '#ff8c00',
-  leftLeg: '#00c800', rightLeg: '#c8ff00',
-  leftFinger: '#888888', rightFinger: '#888888',
-  secondary: '#f472b6',
+  spine: '#38bdf8', head: '#e838f5',
+  leftArm: '#22c55e', rightArm: '#f97316',
+  leftLeg: '#6366f1', rightLeg: '#14b8a6',
+  leftFinger: '#2563eb', rightFinger: '#2563eb',
+  secondary: '#e879f9',
 };
 
 function regionColor(boneName: string): string {
@@ -124,66 +130,53 @@ function LiveSkeletonPreview({
 
   if (!preview) return null;
 
-  const { bones } = preview.built;
-  const worldPositions = preview.worldPositions;
-
-  const segments: Array<{ key: string; start: THREE.Vector3; end: THREE.Vector3; color: string }> = [];
-  for (const bone of bones) {
-    const parent = bone.parent;
-    if (!parent || !(parent instanceof THREE.Bone)) continue;
-    const startPos = worldPositions.get(bone.name as RigBoneName);
-    const endPos   = worldPositions.get(parent.name as RigBoneName);
-    if (!startPos || !endPos) continue;
-    segments.push({ key: bone.name, start: startPos, end: endPos, color: regionColor(bone.name) });
-  }
-
-  const joints: Array<{ key: string; pos: THREE.Vector3; color: string }> = [];
-  for (const bone of bones) {
-    const pos = worldPositions.get(bone.name as RigBoneName);
-    if (!pos) continue;
-    joints.push({ key: bone.name, pos, color: regionColor(bone.name) });
-  }
-
-  return (
-    <group>
-      {segments.map(({ key, start, end, color }) => (
-        <Line key={key} points={[start, end]} color={color} lineWidth={1.5} opacity={0.65} transparent />
-      ))}
-      {joints.map(({ key, pos, color }) => (
-        <mesh key={key} position={pos}>
-          <sphereGeometry args={[0.008, 6, 6]} />
-          <meshBasicMaterial color={color} depthTest={false} transparent opacity={0.75} />
-        </mesh>
-      ))}
-    </group>
-  );
+  return <SkeletonOverlay fitResult={preview} visible />;
 }
 
 // ── Single draggable Mixamo-style bullseye handle ────────────────────────────
 
+interface CalloutLayout {
+  side: 'left' | 'right';
+  labelPos: THREE.Vector3;
+  linePoints: THREE.Vector3[];
+}
+
+interface PeekState {
+  isGhosted: boolean;
+  /** Normalized 2D screen-space nudge direction (in camera right/up plane). */
+  peekDirX: number;
+  peekDirY: number;
+}
+
+const _projA = new THREE.Vector3();
+const _projB = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
-const _delta    = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
 
 interface HandleProps {
   id: LandmarkId;
   position: THREE.Vector3;
-  midlineX: number;
+  callout: CalloutLayout;
   targetMeshRef: React.RefObject<THREE.Mesh | null>;
   orbitControlsRef: React.RefObject<OrbitControlsLike | null>;
+  peekMapRef: React.RefObject<Map<LandmarkId, PeekState>>;
   isActive: boolean;
   isDraggingThis: boolean;
   onDragStateChange: (id: LandmarkId | null, shiftHeld?: boolean) => void;
+  onLoupeChange?: (state: LoupeState) => void;
 }
 
-function LandmarkHandle({
+const LandmarkHandle = memo(function LandmarkHandle({
   id,
   position,
-  midlineX,
+  callout,
   targetMeshRef,
   orbitControlsRef,
+  peekMapRef,
   isActive,
   isDraggingThis,
   onDragStateChange,
+  onLoupeChange,
 }: HandleProps) {
   const setLandmark           = useRiggerStore((s) => s.setLandmark);
   const setActiveLandmark     = useRiggerStore((s) => s.setActiveLandmark);
@@ -191,13 +184,15 @@ function LandmarkHandle({
   const { camera, gl, raycaster } = useThree();
 
   const billboardRef    = useRef<THREE.Group>(null);
+  const discMatRef      = useRef<THREE.MeshBasicMaterial>(null);
+  const ringMatRef      = useRef<THREE.MeshBasicMaterial>(null);
+  const dotMatRef       = useRef<THREE.MeshBasicMaterial>(null);
   const draggingRef     = useRef(false);
   const hoveredRef      = useRef(false);
   const latestPosRef    = useRef(position.clone());
   const cleanupDragRef  = useRef<(() => void) | null>(null);
 
-  const [hovered, setHovered]       = useState(false);
-  const [pillSide, setPillSide]     = useState<'left' | 'right' | 'top' | 'topright' | 'bottomleft' | 'bottom'>('top');
+  const [hovered, setHovered] = useState(false);
 
   // Keep latest position ref current so window drag listener reads fresh anchor
   latestPosRef.current.copy(position);
@@ -205,7 +200,7 @@ function LandmarkHandle({
   const { color, label } = LANDMARK_META[id];
   const emphasized = isActive || hovered || isDraggingThis;
 
-  // Screen-consistent billboard orientation, size scaling, and smart pill side
+  // Screen-consistent billboard orientation, size scaling, and far-side peek offset
   useFrame(() => {
     const group = billboardRef.current;
     if (!group) return;
@@ -213,26 +208,27 @@ function LandmarkHandle({
     // Billboard ring toward camera so it never goes edge-on
     group.quaternion.copy(camera.quaternion);
 
-    // Keep handle consistent ~32px on screen regardless of zoom level
+    // Keep handle consistent ~28px on screen regardless of zoom level
     const dist = camera.position.distanceTo(latestPosRef.current);
-    const baseScale = THREE.MathUtils.clamp(dist * 0.019, 0.014, 0.075);
-    const boost = isDraggingThis ? 1.28 : hovered ? 1.18 : isActive ? 1.15 : 1.0;
+    const baseScale = THREE.MathUtils.clamp(dist * 0.017, 0.012, 0.068);
+    const boost = isDraggingThis ? 1.25 : hovered ? 1.16 : isActive ? 1.14 : 1.0;
+
+    const peek = !emphasized ? peekMapRef.current?.get(id) : undefined;
+    const isGhosted = Boolean(peek?.isGhosted);
+
+    group.visible = !isGhosted;
+    group.position.set(0, 0, 0);
     group.scale.setScalar(baseScale * boost);
 
-    // Determine which side of screen this handle sits on so L/R pills never collide
-    if (id === 'headTop') {
-      if (pillSide !== 'top') setPillSide('top');
-    } else if (id === 'chin') {
-      if (pillSide !== 'bottomleft') setPillSide('bottomleft');
-    } else if (id === 'neckBase') {
-      if (pillSide !== 'topright') setPillSide('topright');
-    } else if (id === 'groin') {
-      if (pillSide !== 'bottom') setPillSide('bottom');
-    } else {
-      _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
-      _delta.set(latestPosRef.current.x - midlineX, 0, 0);
-      const side: 'left' | 'right' = _delta.dot(_camRight) >= 0 ? 'right' : 'left';
-      if (pillSide !== side) setPillSide(side);
+    const alphaMult = isGhosted ? 0.4 : 1.0;
+    if (discMatRef.current) {
+      discMatRef.current.opacity = (isDraggingThis ? 0.35 : emphasized ? 0.24 : 0.55) * alphaMult;
+    }
+    if (ringMatRef.current) {
+      ringMatRef.current.opacity = (emphasized ? 1.0 : 0.72) * alphaMult;
+    }
+    if (dotMatRef.current) {
+      dotMatRef.current.opacity = 1.0 * alphaMult;
     }
   });
 
@@ -256,15 +252,56 @@ function LandmarkHandle({
       if (orbitControlsRef.current) orbitControlsRef.current.enabled = false;
       document.body.style.cursor = 'grabbing';
 
-      // Camera-facing drag plane anchored at this handle's starting depth
-      const camDir = new THREE.Vector3();
-      camera.getWorldDirection(camDir);
-      const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, latestPosRef.current);
+      // Axis-locked drag plane anchored at the marker's initial 3D position based on active camera view:
+      // Front/Back -> X/Y (locks Z), Side -> Y/Z (locks X), Top -> X/Z (locks Y), Free -> camera-facing
+      const activeView = useRiggerStore.getState().activeCameraView;
+      const planeNormal = new THREE.Vector3();
+      if (activeView === 'front' || activeView === 'back') {
+        planeNormal.set(0, 0, 1);
+      } else if (activeView === 'side') {
+        planeNormal.set(1, 0, 0);
+      } else if (activeView === 'top') {
+        planeNormal.set(0, 1, 0);
+      } else {
+        camera.getWorldDirection(planeNormal);
+      }
+
+      const startPos = latestPosRef.current.clone();
+      const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(planeNormal, startPos);
       const hitTarget = new THREE.Vector3();
+      const prevRawHit = startPos.clone();
+      const currentWorldPos = startPos.clone();
+      const constrainedPos = startPos.clone();
+      const deltaVec = new THREE.Vector3();
       const ndc = new THREE.Vector2();
       let lastReportedShift = false;
+      let hasPrevRawHit = false;
+      let precisionActive = false;
+      let lastClientX = clientX;
+      let lastClientY = clientY;
+
+      const emitLoupe = (active: boolean) => {
+        const storedPos = useRiggerStore.getState().landmarks[id] ?? currentWorldPos;
+        onLoupeChange?.({
+          active,
+          label,
+          color,
+          worldPos: storedPos.clone(),
+          clientX: lastClientX,
+          clientY: lastClientY,
+        });
+      };
+
+      // Activate precision magnifier loupe + 0.35× micro-adjustment after >200ms hold/drag
+      const loupeTimer = window.setTimeout(() => {
+        if (!draggingRef.current || !useRiggerStore.getState().enableMagnifier) return;
+        precisionActive = true;
+        emitLoupe(true);
+      }, LOUPE_HOLD_MS);
 
       const updateAtClientPos = (cx: number, cy: number, shiftKey: boolean) => {
+        lastClientX = cx;
+        lastClientY = cy;
         const rect = gl.domElement.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
 
@@ -279,37 +316,99 @@ function LandmarkHandle({
           onDragStateChange(id, shiftKey);
         }
 
-        // Hold Shift to optionally snap directly onto the 3D mesh surface
-        if (shiftKey && targetMeshRef.current) {
-          const hits = raycaster.intersectObject(targetMeshRef.current, true);
-          if (hits.length > 0) {
-            setLandmark(id, hits[0].point.clone());
-            return;
-          }
-        }
-
-        // Default Mixamo mode: smooth camera-plane drag with zero Z-stutter
+        // Pure O(1) plane intersection (zero mesh raycasting)
         if (raycaster.ray.intersectPlane(plane, hitTarget)) {
-          setLandmark(id, hitTarget.clone());
+          if (precisionActive && hasPrevRawHit) {
+            deltaVec.subVectors(hitTarget, prevRawHit).multiplyScalar(PRECISION_SENSITIVITY);
+            currentWorldPos.add(deltaVec);
+          } else {
+            currentWorldPos.copy(hitTarget);
+          }
+          prevRawHit.copy(hitTarget);
+          hasPrevRawHit = true;
+
+          // Strictly lock the orthogonal axis for orthographic/cardinal views
+          if (activeView === 'front' || activeView === 'back') {
+            currentWorldPos.z = startPos.z;
+          } else if (activeView === 'side') {
+            currentWorldPos.x = startPos.x;
+          } else if (activeView === 'top') {
+            currentWorldPos.y = startPos.y;
+          }
+
+          // Shift-drag: constrain movement to the dominant single axis
+          constrainedPos.copy(currentWorldPos);
+          if (shiftKey) {
+            const dx = Math.abs(constrainedPos.x - startPos.x);
+            const dy = Math.abs(constrainedPos.y - startPos.y);
+            const dz = Math.abs(constrainedPos.z - startPos.z);
+            if (activeView === 'front' || activeView === 'back') {
+              if (dx >= dy) constrainedPos.y = startPos.y;
+              else constrainedPos.x = startPos.x;
+            } else if (activeView === 'side') {
+              if (dy >= dz) constrainedPos.z = startPos.z;
+              else constrainedPos.y = startPos.y;
+            } else if (activeView === 'top') {
+              if (dx >= dz) constrainedPos.z = startPos.z;
+              else constrainedPos.x = startPos.x;
+            } else {
+              if (dx >= dy && dx >= dz) {
+                constrainedPos.y = startPos.y;
+                constrainedPos.z = startPos.z;
+              } else if (dy >= dx && dy >= dz) {
+                constrainedPos.x = startPos.x;
+                constrainedPos.z = startPos.z;
+              } else {
+                constrainedPos.x = startPos.x;
+                constrainedPos.y = startPos.y;
+              }
+            }
+          }
+
+          setLandmark(id, constrainedPos.clone());
+          if (precisionActive) emitLoupe(true);
         }
       };
 
       // Do an initial sample in case pointer already moved slightly on click
       updateAtClientPos(clientX, clientY, false);
 
+      // Coalesce high-frequency pointermove events to at most 1 update per animation frame
+      let pendingRaf: number | null = null;
+      let queuedMove: { x: number; y: number; shiftKey: boolean } | null = null;
+
       const handleWindowMove = (ev: PointerEvent) => {
         if (!draggingRef.current) return;
         ev.preventDefault();
-        updateAtClientPos(ev.clientX, ev.clientY, ev.shiftKey);
+        queuedMove = { x: ev.clientX, y: ev.clientY, shiftKey: ev.shiftKey };
+        if (pendingRaf === null) {
+          pendingRaf = window.requestAnimationFrame(() => {
+            pendingRaf = null;
+            if (!draggingRef.current || !queuedMove) return;
+            const m = queuedMove;
+            queuedMove = null;
+            updateAtClientPos(m.x, m.y, m.shiftKey);
+          });
+        }
       };
 
       const finishDrag = () => {
+        window.clearTimeout(loupeTimer);
+        if (pendingRaf !== null) {
+          window.cancelAnimationFrame(pendingRaf);
+          pendingRaf = null;
+        }
+        queuedMove = null;
         window.removeEventListener('pointermove', handleWindowMove);
         window.removeEventListener('pointerup', finishDrag);
         window.removeEventListener('pointercancel', finishDrag);
         cleanupDragRef.current = null;
 
         draggingRef.current = false;
+        if (precisionActive) {
+          precisionActive = false;
+          emitLoupe(false);
+        }
         setIsDraggingLandmark(false);
         onDragStateChange(null, false);
         const st = useRiggerStore.getState();
@@ -325,11 +424,12 @@ function LandmarkHandle({
       window.addEventListener('pointerup', finishDrag);
       window.addEventListener('pointercancel', finishDrag);
     },
-    [camera, gl.domElement, id, onDragStateChange, orbitControlsRef, raycaster, setActiveLandmark, setIsDraggingLandmark, setLandmark, targetMeshRef],
+    [camera, color, gl.domElement, id, label, onDragStateChange, onLoupeChange, orbitControlsRef, raycaster, setActiveLandmark, setIsDraggingLandmark, setLandmark, targetMeshRef],
   );
 
   const onMeshPointerDown = useCallback(
     (e: ThreeEvent<PointerEvent>) => {
+      if (billboardRef.current && !billboardRef.current.visible) return;
       e.stopPropagation();
       startDrag(e.clientX, e.clientY);
     },
@@ -337,6 +437,7 @@ function LandmarkHandle({
   );
 
   const onHoverStart = useCallback(() => {
+    if (billboardRef.current && !billboardRef.current.visible) return;
     hoveredRef.current = true;
     setHovered(true);
     if (!draggingRef.current) {
@@ -356,72 +457,66 @@ function LandmarkHandle({
     }
   }, [orbitControlsRef]);
 
-  // Pill screen-space positioning so paired joints sit outward from midline
+  // Align label pill flush against the outer end of its horizontal leader line
   const pillTransform =
-    pillSide === 'top'
-      ? 'translate(-50%, calc(-100% - 14px))'
-      : pillSide === 'topright'
-      ? 'translate(14px, -110%)'
-      : pillSide === 'bottomleft'
-      ? 'translate(calc(-100% - 14px), -15%)'
-      : pillSide === 'bottom'
-      ? 'translate(-50%, 14px)'
-      : pillSide === 'left'
-      ? 'translate(calc(-100% - 14px), -50%)'
-      : 'translate(14px, -50%)';
+    callout.side === 'right'
+      ? 'translate(0%, -50%)'
+      : 'translate(-100%, -50%)';
 
   return (
-    <group position={position}>
-      {/* Camera-facing bullseye reticle (always visible on top of mesh) */}
-      <group ref={billboardRef}>
-        {/* Generous invisible hit sphere — larger than visual ring so grabbing never misses */}
-        <mesh
-          renderOrder={1000}
-          userData={{ landmarkHandleId: id }}
-          onPointerDown={onMeshPointerDown}
-          onPointerEnter={(e) => { e.stopPropagation(); onHoverStart(); }}
-          onPointerLeave={() => onHoverEnd()}
-        >
-          <sphereGeometry args={[1.75, 12, 12]} />
-          <meshBasicMaterial transparent opacity={0} depthTest={false} depthWrite={false} />
-        </mesh>
-
-        {/* Soft translucent center fill */}
-        <mesh renderOrder={998}>
-          <circleGeometry args={[0.78, 24]} />
-          <meshBasicMaterial
-            color={color}
-            transparent
-            opacity={isDraggingThis ? 0.42 : hovered ? 0.28 : 0.16}
-            depthTest={false}
-            depthWrite={false}
-          />
-        </mesh>
-
-        {/* Crisp white outer contrast halo when hovered / active / dragging */}
-        {emphasized && (
-          <mesh renderOrder={999}>
-            <ringGeometry args={[0.98, 1.24, 32]} />
-            <meshBasicMaterial color="#ffffff" transparent opacity={0.95} depthTest={false} depthWrite={false} />
+    <group>
+      {/* Camera-facing reticle at the joint position */}
+      <group position={position}>
+        <group ref={billboardRef}>
+          {/* Generous invisible hit sphere — larger than visual ring so grabbing never misses */}
+          <mesh
+            renderOrder={1000}
+            userData={{ landmarkHandleId: id }}
+            onPointerDown={onMeshPointerDown}
+            onPointerEnter={(e) => { e.stopPropagation(); onHoverStart(); }}
+            onPointerLeave={() => onHoverEnd()}
+          >
+            <sphereGeometry args={[1.75, 12, 12]} />
+            <meshBasicMaterial transparent opacity={0} depthTest={false} depthWrite={false} />
           </mesh>
-        )}
 
-        {/* Primary color bullseye ring */}
-        <mesh renderOrder={999}>
-          <ringGeometry args={[0.66, 0.98, 32]} />
-          <meshBasicMaterial color={color} transparent opacity={0.98} depthTest={false} depthWrite={false} />
-        </mesh>
+          {/* Dark translucent reticle disc */}
+          <mesh renderOrder={998}>
+            <circleGeometry args={[0.92, 24]} />
+            <meshBasicMaterial
+              ref={discMatRef}
+              color={emphasized ? color : '#09090b'}
+              transparent
+              opacity={isDraggingThis ? 0.35 : emphasized ? 0.24 : 0.55}
+              depthTest={false}
+              depthWrite={false}
+            />
+          </mesh>
 
-        {/* Precision center dot */}
-        <mesh renderOrder={1000}>
-          <circleGeometry args={[0.28, 16]} />
-          <meshBasicMaterial color={emphasized ? '#ffffff' : color} transparent opacity={1} depthTest={false} depthWrite={false} />
-        </mesh>
+          {/* Crisp outer ring (colored when active/hovered, subtle light gray at rest) */}
+          <mesh renderOrder={999}>
+            <ringGeometry args={[0.82, 1.0, 32]} />
+            <meshBasicMaterial
+              ref={ringMatRef}
+              color={emphasized ? color : '#cbd5e1'}
+              transparent
+              opacity={emphasized ? 1.0 : 0.72}
+              depthTest={false}
+              depthWrite={false}
+            />
+          </mesh>
+
+          {/* Precision colored center dot */}
+          <mesh renderOrder={1000}>
+            <circleGeometry args={[0.3, 16]} />
+            <meshBasicMaterial ref={dotMatRef} color={color} transparent opacity={1} depthTest={false} depthWrite={false} />
+          </mesh>
+        </group>
       </group>
 
-      {/* Draggable pill label anchored neatly beside the handle */}
+      {/* Invisible hit pill \u2014 preserves drag target without showing the label text */}
       <Html
-        position={[0, 0, 0]}
+        position={callout.labelPos}
         zIndexRange={isDraggingThis ? [100, 100] : hovered ? [80, 80] : [10, 40]}
         style={{
           pointerEvents: 'none',
@@ -432,6 +527,7 @@ function LandmarkHandle({
           onPointerDown={(ev) => {
             ev.stopPropagation();
             ev.preventDefault();
+            setActiveLandmark(id);
             startDrag(ev.clientX, ev.clientY);
           }}
           onPointerEnter={() => onHoverStart()}
@@ -442,39 +538,14 @@ function LandmarkHandle({
             cursor: isDraggingThis ? 'grabbing' : 'grab',
             userSelect: 'none',
             touchAction: 'none',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 5,
-            minHeight: 24,
-            background: isDraggingThis || isActive ? color : hovered ? 'rgba(24,24,27,0.95)' : 'rgba(9,9,11,0.82)',
-            color: isDraggingThis || isActive ? '#09090b' : '#f4f4f5',
-            padding: '4px 8px',
-            borderRadius: 999,
-            fontSize: 10,
-            lineHeight: '14px',
-            whiteSpace: 'nowrap',
-            fontFamily: 'system-ui, sans-serif',
-            fontWeight: emphasized ? 700 : 500,
-            border: `1.5px solid ${emphasized ? '#ffffff' : color}`,
-            boxShadow: emphasized ? `0 0 10px ${color}` : '0 2px 6px rgba(0,0,0,0.5)',
-            transition: 'background 0.12s, color 0.12s, border-color 0.12s',
+            width: 22,
+            height: 22,
           }}
-        >
-          <span
-            style={{
-              width: 6,
-              height: 6,
-              borderRadius: '999px',
-              background: isDraggingThis || isActive ? '#09090b' : color,
-              flexShrink: 0,
-            }}
-          />
-          <span>{label}</span>
-        </div>
+        />
       </Html>
     </group>
   );
-}
+});
 
 // ── Main component ───────────────────────────────────────────────────────────
 
@@ -483,6 +554,7 @@ interface LandmarkEditorProps {
   orbitControlsRef: React.RefObject<OrbitControlsLike | null>;
   showLivePreview: boolean;
   onDraggingChange?: (draggingId: LandmarkId | null, shiftHeld: boolean) => void;
+  onLoupeChange?: (state: LoupeState) => void;
 }
 
 export function LandmarkEditor({
@@ -490,9 +562,10 @@ export function LandmarkEditor({
   orbitControlsRef,
   showLivePreview,
   onDraggingChange,
+  onLoupeChange,
 }: LandmarkEditorProps) {
   const landmarks             = useRiggerStore((s) => s.landmarks);
-  const landmarkPreset        = useRiggerStore((s) => s.landmarkPreset);
+  const enabledOptionalGroups = useRiggerStore((s) => s.enabledOptionalGroups);
   const activeLandmark        = useRiggerStore((s) => s.activeLandmark);
   const useSymmetry           = useRiggerStore((s) => s.useSymmetry);
   const meshBbox              = useRiggerStore((s) => s.meshBbox);
@@ -500,6 +573,8 @@ export function LandmarkEditor({
   const requiredBonesOnly     = useRiggerStore((s) => s.requiredBonesOnly);
 
   const [draggingId, setDraggingId] = useState<LandmarkId | null>(null);
+  const peekMapRef = useRef<Map<LandmarkId, PeekState>>(new Map());
+  const { camera, size } = useThree();
 
   const handleDragStateChange = useCallback(
     (id: LandmarkId | null, shiftHeld = false) => {
@@ -510,8 +585,8 @@ export function LandmarkEditor({
   );
 
   const visibleLandmarkIds = useMemo(
-    () => getLandmarkIdsForPreset(landmarkPreset),
-    [landmarkPreset],
+    () => getActiveLandmarkIds(enabledOptionalGroups),
+    [enabledOptionalGroups],
   );
 
   const visibleLandmarks = useMemo(() => {
@@ -529,6 +604,119 @@ export function LandmarkEditor({
     if (landmarks.headTop) return landmarks.headTop.x;
     return 0;
   }, [meshBbox, landmarks.headTop]);
+
+  // Compute clean left/right callout columns with anti-overlap Y spacing & elbow leader lines
+  const calloutMap = useMemo(() => {
+    const map = new Map<LandmarkId, CalloutLayout>();
+    const halfWidth = meshBbox
+      ? Math.max(0.32, (meshBbox.max.x - meshBbox.min.x) * 0.5)
+      : 0.42;
+    const height = meshBbox
+      ? Math.max(0.5, meshBbox.max.y - meshBbox.min.y)
+      : 1.7;
+    const columnOffset = Math.max(halfWidth + 0.22, 0.58);
+    const minGap = height * 0.062;
+
+    const leftIds: Array<{ id: LandmarkId; pos: THREE.Vector3 }> = [];
+    const rightIds: Array<{ id: LandmarkId; pos: THREE.Vector3 }> = [];
+
+    for (const id of visibleLandmarkIds) {
+      const pos = visibleLandmarks[id];
+      if (!pos) continue;
+      // Character's right-side joints (negative X) & chin go to viewer-left;
+      // character's left-side joints (positive X) & center (Crown, Neck Base, Groin) go to viewer-right.
+      const isViewerLeft =
+        id.startsWith('right') || id === 'chin';
+      if (isViewerLeft) {
+        leftIds.push({ id, pos });
+      } else {
+        rightIds.push({ id, pos });
+      }
+    }
+
+    const layoutColumn = (
+      items: Array<{ id: LandmarkId; pos: THREE.Vector3 }>,
+      side: 'left' | 'right',
+    ) => {
+      // Sort top-to-bottom by Y
+      const sorted = [...items].sort((a, b) => b.pos.y - a.pos.y);
+      const labelYs = sorted.map((it) => it.pos.y);
+
+      // Push overlapping labels downward so pills never collide
+      for (let i = 1; i < labelYs.length; i++) {
+        if (labelYs[i - 1] - labelYs[i] < minGap) {
+          labelYs[i] = labelYs[i - 1] - minGap;
+        }
+      }
+
+      const sideSign = side === 'right' ? 1 : -1;
+      const labelX = midlineX + sideSign * columnOffset;
+
+      sorted.forEach(({ id, pos }, idx) => {
+        const labelY = labelYs[idx];
+        const labelPos = new THREE.Vector3(labelX, labelY, pos.z);
+        const needsElbow = Math.abs(labelY - pos.y) > 0.008;
+        const linePoints: THREE.Vector3[] = needsElbow
+          ? [
+              pos.clone(),
+              new THREE.Vector3(
+                pos.x + sideSign * Math.min(0.1, Math.abs(labelX - pos.x) * 0.35),
+                labelY,
+                pos.z,
+              ),
+              labelPos,
+            ]
+          : [pos.clone(), labelPos];
+
+        map.set(id, { side, labelPos, linePoints });
+      });
+    };
+
+    layoutColumn(leftIds, 'left');
+    layoutColumn(rightIds, 'right');
+    return map;
+  }, [meshBbox, midlineX, visibleLandmarkIds, visibleLandmarks]);
+
+  // Detect overlapping L/R mirror pairs in screen space (e.g. Side view) and
+  // mark the farther marker for a subtle peek offset + ghosting.
+  useFrame(() => {
+    const map = peekMapRef.current;
+    map.clear();
+    if (size.width <= 0 || size.height <= 0) return;
+
+    const OVERLAP_PX = 36;
+    for (const id of visibleLandmarkIds) {
+      if (!id.startsWith('left')) continue;
+      const partnerId = MIRROR_PAIR[id];
+      if (!partnerId) continue;
+      const posA = visibleLandmarks[id];
+      const posB = visibleLandmarks[partnerId];
+      if (!posA || !posB) continue;
+
+      _projA.copy(posA).project(camera);
+      _projB.copy(posB).project(camera);
+
+      const dx = (_projA.x - _projB.x) * 0.5 * size.width;
+      const dy = (_projA.y - _projB.y) * 0.5 * size.height;
+      const screenDist = Math.hypot(dx, dy);
+      if (screenDist >= OVERLAP_PX) continue;
+
+      const distA = camera.position.distanceToSquared(posA);
+      const distB = camera.position.distanceToSquared(posB);
+      const farId = distA >= distB ? id : partnerId;
+
+      // Nudge along the existing screen separation if non-zero, else upper-right diagonal
+      let peekDirX = 0.85;
+      let peekDirY = 0.52;
+      if (screenDist > 2) {
+        const sign = farId === id ? 1 : -1;
+        peekDirX = (sign * dx) / screenDist;
+        peekDirY = (sign * dy) / screenDist;
+      }
+
+      map.set(farId, { isGhosted: true, peekDirX, peekDirY });
+    }
+  });
 
   // Dashed horizontal link between active dragged handle and its mirrored partner
   const symmetryLine = useMemo(() => {
@@ -566,21 +754,24 @@ export function LandmarkEditor({
         />
       )}
 
-      {/* Placed Mixamo-style landmark handles */}
+      {/* Placed callout landmark handles */}
       {visibleLandmarkIds.map((id) => {
         const pos = visibleLandmarks[id];
-        if (!pos) return null;
+        const callout = calloutMap.get(id);
+        if (!pos || !callout) return null;
         return (
           <LandmarkHandle
             key={id}
             id={id}
             position={pos}
-            midlineX={midlineX}
+            callout={callout}
             targetMeshRef={targetMeshRef}
             orbitControlsRef={orbitControlsRef}
+            peekMapRef={peekMapRef}
             isActive={activeLandmark === id}
             isDraggingThis={draggingId === id}
             onDragStateChange={handleDragStateChange}
+            onLoupeChange={onLoupeChange}
           />
         );
       })}

@@ -12,17 +12,19 @@ import { create } from 'zustand';
 
 import {
   LANDMARK_IDS,
-  getLandmarkIdsForPreset,
+  OPTIONAL_LANDMARK_GROUPS,
+  getActiveLandmarkIds,
   nextUnplacedLandmark,
   type LandmarkId,
   type LandmarkMap,
-  type LandmarkPreset,
+  type OptionalLandmarkGroup,
   type RequiredLandmarkId,
 } from '@/lib/rigger/vrmSkeleton';
 import type { FitResult } from '@/lib/rigger/templateFitter';
 import type { WeightTransferResult } from '@/lib/rigger/weightTransfer';
 import type { DiffusionResult } from '@/lib/rigger/heatDiffusion';
 import type { TestAnimationMode } from '@/lib/rigger/testAnimations';
+import type { ViewportShadingMode } from '@/lib/rigger/viewportShading';
 import type { ExportTarget } from '@/lib/rigger/engineProfiles';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -32,6 +34,7 @@ import type { ExportTarget } from '@/lib/rigger/engineProfiles';
 export type RigStage = 'idle' | 'mesh-loaded' | 'landmarks-ready' | 'rigging' | 'done' | 'error';
 export type UiPhase = 'rig' | 'preview' | 'export';
 export type LandmarkMode = 'auto' | 'manual';
+export type ActiveCameraView = 'front' | 'side' | 'back' | 'top' | 'free';
 export type { ExportTarget };
 
 /**
@@ -85,6 +88,87 @@ export function areAllLandmarksSet(landmarks: Partial<LandmarkMap>): boolean {
 // Store shape
 // ─────────────────────────────────────────────────────────────────────────────
 
+export interface SceneTreeNode {
+  id: string;
+  name: string;
+  kind: 'group' | 'mesh';
+  triangles: number;
+  visible: boolean;
+  children: SceneTreeNode[];
+}
+
+function setSubtreeVisible(node: SceneTreeNode, visible: boolean): SceneTreeNode {
+  return {
+    ...node,
+    visible,
+    children: node.children.map((c) => setSubtreeVisible(c, visible)),
+  };
+}
+
+function toggleNodeInTree(nodes: SceneTreeNode[], id: string): SceneTreeNode[] {
+  return nodes.map((n) => {
+    if (n.id === id) {
+      return setSubtreeVisible(n, !n.visible);
+    }
+    if (n.children.length > 0) {
+      const nextChildren = toggleNodeInTree(n.children, id);
+      const anyChildVisible = nextChildren.some((c) => c.visible);
+      return { ...n, visible: anyChildVisible, children: nextChildren };
+    }
+    return n;
+  });
+}
+
+function collectMeshVisibilities(nodes: SceneTreeNode[], out: Array<{ id: string; visible: boolean }>) {
+  for (const n of nodes) {
+    if (n.kind === 'mesh') out.push({ id: n.id, visible: n.visible });
+    if (n.children.length > 0) collectMeshVisibilities(n.children, out);
+  }
+}
+
+function subtreeContains(node: SceneTreeNode, id: string): boolean {
+  if (node.id === id) return true;
+  return node.children.some((c) => subtreeContains(c, id));
+}
+
+function soloNodeInTree(nodes: SceneTreeNode[], id: string): SceneTreeNode[] {
+  const allMeshes: Array<{ id: string; visible: boolean }> = [];
+  collectMeshVisibilities(nodes, allMeshes);
+
+  // Check if any mesh outside the target subtree is currently visible
+  const targetIds = new Set<string>();
+  const gatherTarget = (list: SceneTreeNode[]) => {
+    for (const n of list) {
+      if (n.id === id) {
+        const addAll = (x: SceneTreeNode) => {
+          targetIds.add(x.id);
+          x.children.forEach(addAll);
+        };
+        addAll(n);
+      } else {
+        gatherTarget(n.children);
+      }
+    }
+  };
+  gatherTarget(nodes);
+
+  const othersVisible = allMeshes.some((m) => !targetIds.has(m.id) && m.visible);
+  if (!othersVisible) {
+    return nodes.map((n) => setSubtreeVisible(n, true));
+  }
+
+  const applySolo = (list: SceneTreeNode[]): SceneTreeNode[] =>
+    list.map((n) => {
+      if (n.id === id) return setSubtreeVisible(n, true);
+      if (subtreeContains(n, id)) {
+        return { ...n, visible: true, children: applySolo(n.children) };
+      }
+      return setSubtreeVisible(n, false);
+    });
+
+  return applySolo(nodes);
+}
+
 export interface RiggerState {
   // ── Mesh ────────────────────────────────────────────────────────────────
   meshFile: File | null;
@@ -92,10 +176,11 @@ export interface RiggerState {
   meshGeometry: THREE.BufferGeometry | null;
   meshMaterial: THREE.Material | THREE.Material[] | null;
   meshBbox: THREE.Box3 | null;
+  sceneTree: SceneTreeNode[];
 
   // ── Landmarks ───────────────────────────────────────────────────────────
   landmarks: Partial<LandmarkMap>;
-  landmarkPreset: LandmarkPreset;
+  enabledOptionalGroups: OptionalLandmarkGroup[];
   landmarkMode: LandmarkMode;
   activeLandmark: LandmarkId | null;
   isDraggingLandmark: boolean;
@@ -113,13 +198,18 @@ export interface RiggerState {
   stage: RigStage;
   uiPhase: UiPhase;
   lockCamera: boolean;
+  activeCameraView: ActiveCameraView;
+  enableMagnifier: boolean;
   progress: { label: string; value: number } | null;
   error: string | null;
 
   // ── Preview toggles ─────────────────────────────────────────────────────
   showSkeleton: boolean;
   showWeightMap: boolean;
+  selectedWeightBone: number | null;
   testAnimation: TestAnimationMode;
+  viewportShading: ViewportShadingMode;
+  shadingUserOverridden: boolean;
 
   // ── Options ─────────────────────────────────────────────────────────────
   characterName: string;
@@ -135,9 +225,13 @@ export interface RiggerState {
   setMeshGeometry: (geometry: THREE.BufferGeometry | null) => void;
   setMeshMaterial: (material: THREE.Material | THREE.Material[] | null) => void;
   setMeshBbox: (bbox: THREE.Box3 | null) => void;
+  setSceneTree: (nodes: SceneTreeNode[]) => void;
+  toggleSceneNode: (id: string) => void;
+  soloSceneNode: (id: string) => void;
+  setAllSceneNodesVisible: (visible: boolean) => void;
   clearMesh: () => void;
   setLandmark: (id: LandmarkId, pos: THREE.Vector3) => void;
-  setLandmarkPreset: (preset: LandmarkPreset) => void;
+  toggleOptionalGroup: (group: OptionalLandmarkGroup) => void;
   clearLandmarks: () => void;
   /** Remove exactly one marker (and its mirrored partner if symmetry is enabled). */
   deleteLandmark: (id: LandmarkId) => void;
@@ -153,12 +247,16 @@ export interface RiggerState {
   setStage: (s: RigStage) => void;
   setUiPhase: (phase: UiPhase) => void;
   setLockCamera: (locked: boolean) => void;
+  setActiveCameraView: (view: ActiveCameraView) => void;
+  setEnableMagnifier: (enabled: boolean) => void;
   backToRig: () => void;
   setProgress: (p: { label: string; value: number } | null) => void;
   setError: (e: string | null) => void;
   toggleSkeleton: () => void;
   toggleWeightMap: () => void;
+  setSelectedWeightBone: (boneIndex: number | null) => void;
   setTestAnimation: (mode: TestAnimationMode) => void;
+  setViewportShading: (mode: ViewportShadingMode) => void;
   setCharacterName: (n: string) => void;
   setExportTarget: (target: ExportTarget) => void;
   setOption: <
@@ -187,9 +285,13 @@ type RiggerStateData = Omit<
   | 'setMeshGeometry'
   | 'setMeshMaterial'
   | 'setMeshBbox'
+  | 'setSceneTree'
+  | 'toggleSceneNode'
+  | 'soloSceneNode'
+  | 'setAllSceneNodesVisible'
   | 'clearMesh'
   | 'setLandmark'
-  | 'setLandmarkPreset'
+  | 'toggleOptionalGroup'
   | 'clearLandmarks'
   | 'deleteLandmark'
   | 'setActiveLandmark'
@@ -204,12 +306,16 @@ type RiggerStateData = Omit<
   | 'setStage'
   | 'setUiPhase'
   | 'setLockCamera'
+  | 'setActiveCameraView'
+  | 'setEnableMagnifier'
   | 'backToRig'
   | 'setProgress'
   | 'setError'
   | 'toggleSkeleton'
   | 'toggleWeightMap'
+  | 'setSelectedWeightBone'
   | 'setTestAnimation'
+  | 'setViewportShading'
   | 'setCharacterName'
   | 'setExportTarget'
   | 'setOption'
@@ -223,9 +329,10 @@ const DEFAULT_STATE: RiggerStateData = {
   meshGeometry: null,
   meshMaterial: null,
   meshBbox: null,
+  sceneTree: [],
   // Landmarks
   landmarks: {},
-  landmarkPreset: '14',
+  enabledOptionalGroups: [],
   landmarkMode: 'auto',
   activeLandmark: null,
   isDraggingLandmark: false,
@@ -240,12 +347,17 @@ const DEFAULT_STATE: RiggerStateData = {
   stage: 'idle',
   uiPhase: 'rig',
   lockCamera: false,
+  activeCameraView: 'front',
+  enableMagnifier: true,
   progress: null,
   error: null,
   // Preview toggles
   showSkeleton: true,
   showWeightMap: false,
+  selectedWeightBone: null,
   testAnimation: 'tpose' as TestAnimationMode,
+  viewportShading: 'solid',
+  shadingUserOverridden: false,
   // Options
   characterName: '',
   exportTarget: 'vrm',
@@ -274,6 +386,7 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
         meshGeometry: null,
         meshMaterial: null,
         meshBbox: null,
+        sceneTree: [],
         stage: 'mesh-loaded',
         uiPhase: 'rig',
         lockCamera: false,
@@ -295,6 +408,23 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
 
   setMeshBbox: (bbox) => set({ meshBbox: bbox }),
 
+  setSceneTree: (sceneTree) => set({ sceneTree }),
+
+  toggleSceneNode: (id) =>
+    set((s) => ({
+      sceneTree: toggleNodeInTree(s.sceneTree, id),
+    })),
+
+  soloSceneNode: (id) =>
+    set((s) => ({
+      sceneTree: soloNodeInTree(s.sceneTree, id),
+    })),
+
+  setAllSceneNodesVisible: (visible) =>
+    set((s) => ({
+      sceneTree: s.sceneTree.map((n) => setSubtreeVisible(n, visible)),
+    })),
+
   clearMesh: () => {
     set((s) => {
       if (s.meshUrl) URL.revokeObjectURL(s.meshUrl);
@@ -313,7 +443,12 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
         } else {
           const pairId = MIRROR_PAIR[id];
           if (pairId) {
-            nextLandmarks[pairId] = new THREE.Vector3(-pos.x, pos.y, pos.z);
+            const existingPartner = s.landmarks[pairId];
+            const partnerX =
+              s.activeCameraView === 'side' && existingPartner
+                ? existingPartner.x
+                : -pos.x;
+            nextLandmarks[pairId] = new THREE.Vector3(partnerX, pos.y, pos.z);
           }
         }
       }
@@ -324,16 +459,67 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
     });
   },
 
-  setLandmarkPreset: (preset) => {
+  toggleOptionalGroup: (group) => {
     set((s) => {
-      const allowed = getLandmarkIdsForPreset(preset);
-      const nextActive =
-        s.activeLandmark && allowed.includes(s.activeLandmark)
-          ? s.activeLandmark
-          : null;
+      const exists = s.enabledOptionalGroups.includes(group);
+      const groupDef = OPTIONAL_LANDMARK_GROUPS.find((g) => g.id === group);
+      if (!groupDef) return s;
+
+      if (exists) {
+        const nextGroups = s.enabledOptionalGroups.filter((g) => g !== group);
+        const nextLandmarks = { ...s.landmarks };
+        for (const id of groupDef.landmarks) {
+          delete nextLandmarks[id];
+        }
+        const activeCleared =
+          s.activeLandmark && groupDef.landmarks.includes(s.activeLandmark)
+            ? null
+            : s.activeLandmark;
+        return {
+          enabledOptionalGroups: nextGroups,
+          landmarks: nextLandmarks,
+          activeLandmark: activeCleared,
+        };
+      }
+
+      // Enabling: auto-seed initial positions from neighboring core landmarks if placed
+      const nextGroups = [...s.enabledOptionalGroups, group];
+      const nextLandmarks: Partial<LandmarkMap> = { ...s.landmarks };
+      const lm = s.landmarks;
+
+      if (group === 'elbows') {
+        if (!nextLandmarks.leftElbow && lm.leftShoulder && lm.leftWrist) {
+          nextLandmarks.leftElbow = lm.leftShoulder.clone().lerp(lm.leftWrist, 0.5);
+        }
+        if (!nextLandmarks.rightElbow && lm.rightShoulder && lm.rightWrist) {
+          nextLandmarks.rightElbow = lm.rightShoulder.clone().lerp(lm.rightWrist, 0.5);
+        }
+      } else if (group === 'knees') {
+        if (!nextLandmarks.leftKnee && lm.leftHip && lm.leftAnkle) {
+          nextLandmarks.leftKnee = lm.leftHip.clone().lerp(lm.leftAnkle, 0.5);
+        }
+        if (!nextLandmarks.rightKnee && lm.rightHip && lm.rightAnkle) {
+          nextLandmarks.rightKnee = lm.rightHip.clone().lerp(lm.rightAnkle, 0.5);
+        }
+      } else if (group === 'chin') {
+        if (!nextLandmarks.chin && lm.neckBase && lm.headTop) {
+          nextLandmarks.chin = lm.neckBase.clone().lerp(lm.headTop, 0.32);
+        }
+      } else if (group === 'groin') {
+        if (!nextLandmarks.groin && lm.leftHip && lm.rightHip) {
+          const mid = lm.leftHip.clone().lerp(lm.rightHip, 0.5);
+          const height = lm.headTop && lm.leftAnkle ? Math.abs(lm.headTop.y - lm.leftAnkle.y) : 1.7;
+          mid.y -= height * 0.03;
+          nextLandmarks.groin = mid;
+        }
+      }
+
+      const activeIds = getActiveLandmarkIds(nextGroups);
+      const nextActive = nextUnplacedLandmark(null, nextLandmarks, activeIds);
       return {
-        landmarkPreset: preset,
-        activeLandmark: nextActive,
+        enabledOptionalGroups: nextGroups,
+        landmarks: nextLandmarks,
+        activeLandmark: s.activeLandmark ?? nextActive,
       };
     });
   },
@@ -400,9 +586,20 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
     uiPhase: phase,
     ...(phase !== 'rig' ? { activeLandmark: null, isDraggingLandmark: false } : {}),
     ...(phase === 'preview' && !s.fitResult ? {} : {}),
+    viewportShading: s.shadingUserOverridden
+      ? s.viewportShading
+      : phase === 'rig'
+      ? 'solid'
+      : phase === 'preview'
+      ? 'material'
+      : s.viewportShading,
   })),
 
   setLockCamera: (locked) => set({ lockCamera: locked }),
+
+  setActiveCameraView: (activeCameraView) => set({ activeCameraView }),
+
+  setEnableMagnifier: (enableMagnifier) => set({ enableMagnifier }),
 
   backToRig: () => set((s) => ({
     uiPhase: 'rig',
@@ -437,7 +634,12 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
 
   toggleWeightMap: () => set((s) => ({ showWeightMap: !s.showWeightMap })),
 
+  setSelectedWeightBone: (selectedWeightBone) => set({ selectedWeightBone }),
+
   setTestAnimation: (mode) => set({ testAnimation: mode }),
+
+  setViewportShading: (viewportShading) =>
+    set({ viewportShading, shadingUserOverridden: true }),
 
   // ── Options ───────────────────────────────────────────────────────────────
 

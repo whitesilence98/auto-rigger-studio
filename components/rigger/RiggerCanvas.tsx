@@ -3,14 +3,23 @@
 import * as THREE from 'three';
 import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { OrbitControls, GizmoHelper, GizmoViewport } from '@react-three/drei';
-import { GLTFLoader, OBJLoader } from 'three-stdlib';
-import { useRiggerStore } from '@/lib/rigger/store';
-import { getLandmarkIdsForPreset, nextUnplacedLandmark, type LandmarkId, type VrmBoneName } from '@/lib/rigger/vrmSkeleton';
+import { OrbitControls, GizmoHelper, GizmoViewport, Environment, Lightformer } from '@react-three/drei';
+import { GLTFLoader, OBJLoader, FBXLoader } from 'three-stdlib';
+import { useRiggerStore, type SceneTreeNode } from '@/lib/rigger/store';
+import { SceneOutliner } from '@/components/rigger/SceneOutliner';
+import { PhotoPosePanel, type VideoMediaState } from '@/components/rigger/PhotoPosePanel';
+import { getActiveLandmarkIds, nextUnplacedLandmark, type LandmarkId, type VrmBoneName } from '@/lib/rigger/vrmSkeleton';
 import { SkeletonOverlay } from '@/components/rigger/SkeletonOverlay';
 import { LandmarkEditor, LANDMARK_META, type OrbitControlsLike } from '@/components/rigger/LandmarkEditor';
-import { RiggerStepBar } from '@/components/rigger/RiggerSidebar';
-import { buildWeightHeatmapColors } from '@/lib/rigger/weightTransfer';
+import {
+  MagnifierCapture,
+  MagnifierLoupeHud,
+  updateLoupeHudDom,
+  type LoupeState,
+  type LoupeDomHandles,
+} from '@/components/rigger/MagnifierLoupe';
+import { buildWeightHeatmapColors, buildBoneWeightHeatmapColors } from '@/lib/rigger/weightTransfer';
+import { WeightInspectorPanel } from '@/components/rigger/WeightInspectorPanel';
 import { createRiggedSkinnedMesh } from '@/lib/rigger/exportRiggedGlb';
 import {
   driveTestAnimation,
@@ -18,9 +27,88 @@ import {
   preloadGlbAnimations,
   type TestAnimationMode,
 } from '@/lib/rigger/testAnimations';
+import {
+  extractPoseFromImage,
+  applyExtractedPose,
+  applyPoseFrame,
+  type ExtractedVrmPose,
+  type PoseSolveOptions,
+  type VideoPoseFrame,
+} from '@/lib/rigger/imageToPose';
 import { bakeAndMergeSceneMeshes, transformMeshGeometry } from '@/lib/rigger/normalizeMesh';
+import { raycastVolumeCenter } from '@/lib/rigger/raycastVolume';
+import {
+  VIEWPORT_SHADING_MODES,
+  applyViewportShadingToMesh,
+  registerOriginalMeshMaterial,
+  type ViewportShadingMode,
+} from '@/lib/rigger/viewportShading';
 
-type CameraViewPreset = 'front' | 'side' | 'back' | 'fit';
+type CameraViewPreset = 'front' | 'side' | 'back' | 'top' | 'fit';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Subtle radial-fading dot-matrix floor plane
+// ─────────────────────────────────────────────────────────────────────────────
+
+function DotMatrixFloor() {
+  const material = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        uniforms: {
+          uDotColor: { value: new THREE.Color('#94A3B8') },
+          uSpacing: { value: 0.16 },
+          uDotRadius: { value: 0.011 },
+          uDotFadeRadius: { value: 3.8 },
+          uDotMaxOpacity: { value: 0.42 },
+        },
+        vertexShader: /* glsl */ `
+          varying vec3 vWorldPos;
+          void main() {
+            vec4 worldPos = modelMatrix * vec4(position, 1.0);
+            vWorldPos = worldPos.xyz;
+            gl_Position = projectionMatrix * viewMatrix * worldPos;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform vec3 uDotColor;
+          uniform float uSpacing;
+          uniform float uDotRadius;
+          uniform float uDotFadeRadius;
+          uniform float uDotMaxOpacity;
+          varying vec3 vWorldPos;
+
+          void main() {
+            vec2 coord = vWorldPos.xz;
+            float radialDist = length(coord);
+
+            vec2 cell = fract(coord / uSpacing + 0.5) - 0.5;
+            float distToDot = length(cell * uSpacing);
+            float aa = max(fwidth(distToDot), 0.0018);
+            float dotMask = 1.0 - smoothstep(uDotRadius - aa, uDotRadius + aa, distToDot);
+            float dotFade = 1.0 - smoothstep(0.25, uDotFadeRadius, radialDist);
+            float alpha = dotMask * dotFade * dotFade * uDotMaxOpacity;
+
+            if (alpha < 0.003) discard;
+            gl_FragColor = vec4(uDotColor, alpha);
+          }
+        `,
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    return () => material.dispose();
+  }, [material]);
+
+  return (
+    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.002, 0]} renderOrder={-1}>
+      <planeGeometry args={[12, 12]} />
+      <primitive object={material} attach="material" />
+    </mesh>
+  );
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Inner 3D Scene
@@ -30,18 +118,28 @@ interface SceneContentProps {
   cameraSnapRef: React.MutableRefObject<((preset: CameraViewPreset) => void) | null>;
   meshTransformRef: React.MutableRefObject<((axis: 'x' | 'y' | 'z', deg: number) => void) | null>;
   onDraggingChange: (id: LandmarkId | null, shiftHeld: boolean) => void;
+  onLoupeChange: (state: LoupeState) => void;
+  loupeRef: React.MutableRefObject<LoupeState>;
+  canvas2dRef: React.RefObject<HTMLCanvasElement | null>;
+  photoPose: ExtractedVrmPose | null;
+  videoPoseRef: React.MutableRefObject<VideoPoseFrame | null>;
+  hasVideoMedia: boolean;
+  photoPoseOptions: PoseSolveOptions;
 }
 
-function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: SceneContentProps) {
+function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLoupeChange, loupeRef, canvas2dRef, photoPose, videoPoseRef, hasVideoMedia, photoPoseOptions }: SceneContentProps) {
   const meshUrl         = useRiggerStore((s) => s.meshUrl);
   const meshFile        = useRiggerStore((s) => s.meshFile);
   const meshBbox        = useRiggerStore((s) => s.meshBbox);
   const stage           = useRiggerStore((s) => s.stage);
   const uiPhase         = useRiggerStore((s) => s.uiPhase);
   const lockCamera      = useRiggerStore((s) => s.lockCamera);
+  const setActiveCameraView = useRiggerStore((s) => s.setActiveCameraView);
   const fitResult       = useRiggerStore((s) => s.fitResult);
-  const showSkeleton    = useRiggerStore((s) => s.showSkeleton);
-  const showWeightMap   = useRiggerStore((s) => s.showWeightMap);
+  const showSkeleton       = useRiggerStore((s) => s.showSkeleton);
+  const showWeightMap      = useRiggerStore((s) => s.showWeightMap);
+  const selectedWeightBone = useRiggerStore((s) => s.selectedWeightBone);
+  const viewportShading    = useRiggerStore((s) => s.viewportShading);
   const smoothWeights   = useRiggerStore((s) => s.smoothWeights);
   const rawWeights      = useRiggerStore((s) => s.rawWeights);
   const testAnimation   = useRiggerStore((s) => s.testAnimation);
@@ -54,14 +152,18 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
   const setMeshGeometry = useRiggerStore((s) => s.setMeshGeometry);
   const setMeshMaterial = useRiggerStore((s) => s.setMeshMaterial);
   const setMeshBbox     = useRiggerStore((s) => s.setMeshBbox);
+  const sceneTree       = useRiggerStore((s) => s.sceneTree);
+  const setSceneTree    = useRiggerStore((s) => s.setSceneTree);
   const setError        = useRiggerStore((s) => s.setError);
   const landmarks       = useRiggerStore((s) => s.landmarks);
   const setLandmarkMissFlash = useRiggerStore((s) => s.setLandmarkMissFlash);
 
-  const { camera } = useThree();
+  const { camera, gl, raycaster } = useThree();
   const orbitControlsRef = useRef<OrbitControlsLike | null>(null);
   const [loadedObject, setLoadedObject] = useState<THREE.Object3D | null>(null);
   const primaryMeshRef = useRef<THREE.Mesh | null>(null);
+  const rawSceneRef    = useRef<THREE.Object3D | null>(null);
+  const rawMeshesById  = useRef<Map<string, THREE.Mesh>>(new Map());
   const pendingPoint = useRef<THREE.Vector3 | null>(null);
   const [ghost, setGhost] = useState<THREE.Vector3 | null>(null);
 
@@ -77,10 +179,16 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
       const controls = orbitControlsRef.current;
       if (preset === 'front') {
         camera.position.set(center.x, center.y + size.y * 0.03, center.z + dist);
+        setActiveCameraView('front');
       } else if (preset === 'back') {
         camera.position.set(center.x, center.y + size.y * 0.03, center.z - dist);
+        setActiveCameraView('back');
       } else if (preset === 'side') {
         camera.position.set(center.x + dist, center.y + size.y * 0.03, center.z);
+        setActiveCameraView('side');
+      } else if (preset === 'top') {
+        camera.position.set(center.x, center.y + dist, center.z + 0.001);
+        setActiveCameraView('top');
       } else {
         // Fit: keep current viewing angle, re-center & scale distance to bbox
         const prevTarget = controls ? controls.target : center;
@@ -119,12 +227,24 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
   }, [meshTransformRef, stage, clearLandmarks, setStage, setMeshBbox, snapCamera]);
 
   // ── Skinned mesh for animation preview ────────────────────────────────────
+  const restQuatsRef = useRef<Map<VrmBoneName, THREE.Quaternion>>(new Map());
+  const boneMapRef   = useRef<Map<VrmBoneName, THREE.Bone>>(new Map());
   const weights = smoothWeights || rawWeights;
   const skinnedMesh = useMemo(() => {
     if (!fitResult || !weights || !primaryMeshRef.current?.geometry) return null;
     const geo = primaryMeshRef.current.geometry;
-    const mat = primaryMeshRef.current.material ?? new THREE.MeshStandardMaterial({ color: 0xcccccc });
-    return createRiggedSkinnedMesh(geo, mat, fitResult, weights);
+    const mat = useRiggerStore.getState().meshMaterial ?? primaryMeshRef.current.material ?? new THREE.MeshStandardMaterial({ color: 0xcccccc });
+    // Force every bone back to its true rest pose before (re)binding — a live
+    // test animation (walk/run/idle) may be mid-pose when weight sliders
+    // trigger a rebuild, and calculateInverses() would otherwise bake that
+    // mid-animation pose as the new bind pose, warping skin vs. skeleton.
+    if (boneMapRef.current.size > 0 && restQuatsRef.current.size > 0) {
+      driveTestAnimation(boneMapRef.current, restQuatsRef.current, 'tpose', 0);
+      fitResult.built.root.updateMatrixWorld(true);
+    }
+    const sm = createRiggedSkinnedMesh(geo, mat, fitResult, weights);
+    registerOriginalMeshMaterial(sm, mat);
+    return sm;
   }, [fitResult, weights]);
 
   useEffect(() => {
@@ -132,26 +252,42 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
   }, []);
 
   // Capture rest pose quaternions once when skinnedMesh is built
-  const restQuatsRef = useRef<Map<VrmBoneName, THREE.Quaternion>>(new Map());
-  const boneMapRef   = useRef<Map<VrmBoneName, THREE.Bone>>(new Map());
   useEffect(() => {
     if (!fitResult || !skinnedMesh) return;
     boneMapRef.current = fitResult.built.boneMap as Map<VrmBoneName, THREE.Bone>;
     restQuatsRef.current = captureRestPose(boneMapRef.current);
   }, [fitResult, skinnedMesh]);
 
-  // Immediately reset bones to rest pose when returning to T-pose
+  // Immediately apply static poses (T-pose reset or MediaPipe Photo Pose)
   useEffect(() => {
-    if (testAnimation === 'tpose' && fitResult && restQuatsRef.current.size > 0) {
+    if (!fitResult || restQuatsRef.current.size === 0) return;
+    if (testAnimation === 'tpose') {
       driveTestAnimation(boneMapRef.current, restQuatsRef.current, 'tpose', 0);
       fitResult.built.root.updateMatrixWorld(true);
+    } else if (testAnimation === 'photo' && photoPose) {
+      applyExtractedPose(boneMapRef.current, restQuatsRef.current, photoPose, photoPoseOptions);
+      fitResult.built.root.updateMatrixWorld(true);
     }
-  }, [testAnimation, fitResult]);
+  }, [testAnimation, fitResult, photoPose, photoPoseOptions]);
 
   // Animation loop
   useFrame(({ clock }) => {
     if (stage !== 'done' || !skinnedMesh || !fitResult || restQuatsRef.current.size === 0) return;
     if (testAnimation === 'tpose') return;
+    if (testAnimation === 'photo') {
+      if (hasVideoMedia && videoPoseRef.current) {
+        const alpha = (photoPoseOptions.smooth ?? true) ? 0.35 : 1;
+        applyPoseFrame(
+          boneMapRef.current,
+          restQuatsRef.current,
+          videoPoseRef.current.worldLandmarks,
+          photoPoseOptions,
+          alpha,
+        );
+        fitResult.built.root.updateMatrixWorld(true);
+      }
+      return;
+    }
     driveTestAnimation(boneMapRef.current, restQuatsRef.current, testAnimation, clock.getElapsedTime());
     fitResult.built.root.updateMatrixWorld(true);
   });
@@ -159,6 +295,9 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
   // ── Load Mesh ──────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!meshUrl) {
+      rawSceneRef.current = null;
+      rawMeshesById.current.clear();
+      setSceneTree([]);
       setLoadedObject(null);
       primaryMeshRef.current = null;
       setMeshGeometry(null);
@@ -167,9 +306,10 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
       return;
     }
 
-    const isObj = meshFile?.name.toLowerCase().endsWith('.obj');
+    const lowerName = meshFile?.name.toLowerCase() ?? '';
+    const isObj = lowerName.endsWith('.obj');
+    const isFbx = lowerName.endsWith('.fbx');
     let isCancelled = false;
-    let bakedMesh: THREE.Mesh | null = null;
 
     if (isObj) {
       new OBJLoader().load(
@@ -177,6 +317,23 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
         (obj) => { if (!isCancelled) processLoadedScene(obj); },
         undefined,
         (err) => { if (!isCancelled) setError(`OBJ load failed: ${err instanceof Error ? err.message : String(err)}`); },
+      );
+    } else if (isFbx) {
+      new FBXLoader().load(
+        meshUrl,
+        (fbx) => {
+          if (isCancelled) return;
+          // Auto-convert cm-authored FBX (e.g. 170 units tall) to meters (~1.7m)
+          const rawBox = new THREE.Box3().setFromObject(fbx);
+          const rawHeight = rawBox.max.y - rawBox.min.y;
+          if (rawHeight > 10) {
+            fbx.scale.multiplyScalar(0.01);
+            fbx.updateMatrixWorld(true);
+          }
+          processLoadedScene(fbx);
+        },
+        undefined,
+        (err) => { if (!isCancelled) setError(`FBX load failed: ${err instanceof Error ? err.message : String(err)}`); },
       );
     } else {
       new GLTFLoader().load(
@@ -188,12 +345,64 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
     }
 
     function processLoadedScene(scene: THREE.Object3D) {
+      rawSceneRef.current = scene;
+      const byId = new Map<string, THREE.Mesh>();
+      let meshCounter = 0;
+
+      const buildTreeNode = (obj: THREE.Object3D): SceneTreeNode | null => {
+        const asMesh = obj as THREE.Mesh;
+        if (asMesh.isMesh) {
+          const pos = asMesh.geometry?.getAttribute('position');
+          if (!pos || pos.count === 0) return null;
+          meshCounter += 1;
+          const triCount = asMesh.geometry.index
+            ? Math.floor(asMesh.geometry.index.count / 3)
+            : Math.floor(pos.count / 3);
+          byId.set(asMesh.uuid, asMesh);
+          return {
+            id: asMesh.uuid,
+            name: asMesh.name?.trim() || `Mesh ${meshCounter}`,
+            kind: 'mesh',
+            triangles: triCount,
+            visible: asMesh.visible,
+            children: [],
+          };
+        }
+
+        const childNodes: SceneTreeNode[] = [];
+        for (const child of obj.children) {
+          const built = buildTreeNode(child);
+          if (built) childNodes.push(built);
+        }
+        if (childNodes.length === 0) return null;
+
+        // Unwrap unnamed pass-through wrapper nodes with a single child
+        if (!obj.name?.trim() && childNodes.length === 1 && obj !== scene) {
+          return childNodes[0];
+        }
+
+        const totalTris = childNodes.reduce((sum, c) => sum + c.triangles, 0);
+        return {
+          id: obj.uuid,
+          name: obj.name?.trim() || (obj === scene ? (meshFile?.name || 'Scene') : 'Group'),
+          kind: 'group',
+          triangles: totalTris,
+          visible: childNodes.some((c) => c.visible),
+          children: childNodes,
+        };
+      };
+
+      const rootNode = buildTreeNode(scene);
+      rawMeshesById.current = byId;
+      setSceneTree(rootNode ? [rootNode] : []);
+
       const merged = bakeAndMergeSceneMeshes(scene);
       if (!merged) { setError('No mesh geometry found in uploaded file.'); return; }
-      bakedMesh = merged;
       const geom = merged.geometry;
       geom.computeBoundingBox();
+      primaryMeshRef.current?.geometry.dispose();
       primaryMeshRef.current = merged;
+      registerOriginalMeshMaterial(merged, merged.material);
       const bb = geom.boundingBox?.clone() ?? new THREE.Box3().setFromObject(merged);
       setMeshGeometry(geom);
       setMeshMaterial(merged.material);
@@ -204,16 +413,77 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
 
     return () => {
       isCancelled = true;
-      bakedMesh?.geometry.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meshUrl, meshFile, setError, setMeshBbox, setMeshGeometry]);
+  }, [meshUrl, meshFile, setError, setMeshBbox, setMeshGeometry, setSceneTree]);
 
-  // ── Heatmap colors ─────────────────────────────────────────────────────────
+  // ── Re-bake merged mesh whenever Scene Outliner visibility toggles ─────────
+  const flatMeshVisibility = useMemo(() => {
+    const out: Array<{ id: string; visible: boolean }> = [];
+    const walk = (nodes: SceneTreeNode[]) => {
+      for (const n of nodes) {
+        if (n.kind === 'mesh') out.push({ id: n.id, visible: n.visible });
+        if (n.children.length > 0) walk(n.children);
+      }
+    };
+    walk(sceneTree);
+    return out;
+  }, [sceneTree]);
+
+  const propsVisSignature = useMemo(
+    () => flatMeshVisibility.map((p) => (p.visible ? '1' : '0')).join(''),
+    [flatMeshVisibility],
+  );
+  const lastAppliedSigRef = useRef<string>('');
+
+  useEffect(() => {
+    const rawScene = rawSceneRef.current;
+    if (!rawScene || flatMeshVisibility.length === 0) {
+      lastAppliedSigRef.current = '';
+      return;
+    }
+    if (lastAppliedSigRef.current === '') {
+      // Initial load already baked the mesh
+      lastAppliedSigRef.current = propsVisSignature;
+      return;
+    }
+    if (lastAppliedSigRef.current === propsVisSignature) return;
+    lastAppliedSigRef.current = propsVisSignature;
+
+    for (const prop of flatMeshVisibility) {
+      const m = rawMeshesById.current.get(prop.id);
+      if (m) m.visible = prop.visible;
+    }
+
+    const merged = bakeAndMergeSceneMeshes(rawScene);
+    primaryMeshRef.current?.geometry.dispose();
+    if (!merged) {
+      primaryMeshRef.current = null;
+      setMeshGeometry(null);
+      setMeshMaterial(null);
+      setMeshBbox(null);
+      setLoadedObject(null);
+      return;
+    }
+
+    const geom = merged.geometry;
+    geom.computeBoundingBox();
+    primaryMeshRef.current = merged;
+    const bb = geom.boundingBox?.clone() ?? new THREE.Box3().setFromObject(merged);
+    setMeshGeometry(geom);
+    setMeshMaterial(merged.material);
+    setMeshBbox(bb);
+    setLoadedObject(merged);
+  }, [propsVisSignature, flatMeshVisibility, setMeshBbox, setMeshGeometry, setMeshMaterial]);
+
+  // ── Heatmap colors (all-bones overview or Blender per-bone ramp) ──────────
   const heatmapColors = useMemo(() => {
     if (!showWeightMap || !weights || !fitResult) return null;
+    if (selectedWeightBone !== null) {
+      return buildBoneWeightHeatmapColors(weights, selectedWeightBone);
+    }
     return buildWeightHeatmapColors(weights, fitResult.built.bones.length);
-  }, [showWeightMap, weights, fitResult]);
+  }, [showWeightMap, weights, fitResult, selectedWeightBone]);
 
   useEffect(() => {
     const targets = [primaryMeshRef.current, skinnedMesh].filter(
@@ -227,13 +497,9 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
       } else if (mesh.geometry.getAttribute('color')) {
         mesh.geometry.deleteAttribute('color');
       }
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      mats.forEach((m) => {
-        m.vertexColors = Boolean(heatmapColors);
-        m.needsUpdate = true;
-      });
+      applyViewportShadingToMesh(mesh, viewportShading, Boolean(heatmapColors));
     }
-  }, [heatmapColors, skinnedMesh]);
+  }, [heatmapColors, skinnedMesh, viewportShading, loadedObject]);
 
   // Dispose cloned skinned geometry when replaced or unmounted
   useEffect(() => {
@@ -242,23 +508,6 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
     };
   }, [skinnedMesh]);
 
-  // Live SkeletonHelper that tracks animated bones
-  const liveSkeletonHelper = useMemo(() => {
-    if (!fitResult) return null;
-    const helper = new THREE.SkeletonHelper(fitResult.built.root);
-    const mat = helper.material as THREE.LineBasicMaterial;
-    mat.depthTest = false;
-    mat.transparent = true;
-    mat.opacity = 0.85;
-    return helper;
-  }, [fitResult]);
-
-  useEffect(() => {
-    return () => {
-      liveSkeletonHelper?.dispose();
-    };
-  }, [liveSkeletonHelper]);
-
   // ── Click-to-place active landmark ────────────────────────────────────────
   /* Orbiting and placing used to be mutually exclusive: selecting a marker
      disabled OrbitControls, so looking at the far side of the model meant
@@ -266,7 +515,31 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
      and decide on pointer-up: a press that barely moved is a placement, a
      press that travelled is an orbit. */
   const pressOrigin = useRef<{ x: number; y: number; id: LandmarkId } | null>(null);
+  const meshLoupeTimerRef = useRef<number | null>(null);
+  const meshLoupeActiveRef = useRef(false);
   const CLICK_SLOP_PX = 5;
+
+  const clearMeshLoupe = useCallback(() => {
+    if (meshLoupeTimerRef.current !== null) {
+      window.clearTimeout(meshLoupeTimerRef.current);
+      meshLoupeTimerRef.current = null;
+    }
+    if (meshLoupeActiveRef.current) {
+      meshLoupeActiveRef.current = false;
+      onLoupeChange({
+        active: false,
+        label: '',
+        color: '#0EA5E9',
+        worldPos: new THREE.Vector3(),
+        clientX: 0,
+        clientY: 0,
+      });
+    }
+  }, [onLoupeChange]);
+
+  useEffect(() => {
+    return () => clearMeshLoupe();
+  }, [clearMeshLoupe]);
 
   const handleMeshPointerDown = (e: {
     stopPropagation: () => void;
@@ -281,12 +554,46 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
     }
     if (uiPhase !== 'rig' || !activeLandmark) return;
     e.stopPropagation();
-    pressOrigin.current = { x: e.clientX ?? 0, y: e.clientY ?? 0, id: activeLandmark };
-    // Record where the press landed; the commit happens on pointer-up.
-    pendingPoint.current = e.point.clone();
+    const cx = e.clientX ?? 0;
+    const cy = e.clientY ?? 0;
+    pressOrigin.current = { x: cx, y: cy, id: activeLandmark };
+    // Record volume-centered 3D point (midpoint between front & back mesh surface)
+    let targetPoint = e.point.clone();
+    if (primaryMeshRef.current && e.clientX !== undefined && e.clientY !== undefined) {
+      const rect = gl.domElement.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const ndc = new THREE.Vector2(
+          ((cx - rect.left) / rect.width) * 2 - 1,
+          -((cy - rect.top) / rect.height) * 2 + 1,
+        );
+        raycaster.setFromCamera(ndc, camera);
+        const volPt = raycastVolumeCenter(raycaster, primaryMeshRef.current);
+        if (volPt) targetPoint = volPt;
+      }
+    }
+    pendingPoint.current = targetPoint;
+
+    // Activate magnifier loupe if holding/touching the 3D model for >200ms
+    clearMeshLoupe();
+    const meta = LANDMARK_META[activeLandmark];
+    const pt = e.point.clone();
+    meshLoupeTimerRef.current = window.setTimeout(() => {
+      meshLoupeTimerRef.current = null;
+      if (!pressOrigin.current) return;
+      meshLoupeActiveRef.current = true;
+      onLoupeChange({
+        active: true,
+        label: meta.label,
+        color: meta.color,
+        worldPos: pt,
+        clientX: cx,
+        clientY: cy,
+      });
+    }, 200);
   };
 
   const handleMeshPointerUp = (e: { clientX?: number; clientY?: number }) => {
+    clearMeshLoupe();
     const origin = pressOrigin.current;
     pressOrigin.current = null;
     if (!origin) return;
@@ -300,7 +607,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
     setLandmark(origin.id, point);
     // Advance straight to the next empty marker — Mixamo-style — instead of
     // dropping the user back to the sidebar after every single click.
-    const activeOrder = getLandmarkIdsForPreset(useRiggerStore.getState().landmarkPreset);
+    const activeOrder = getActiveLandmarkIds(useRiggerStore.getState().enabledOptionalGroups);
     const next = nextUnplacedLandmark(origin.id, { ...landmarks, [origin.id]: point }, activeOrder);
     setActiveLandmark(next);
   };
@@ -318,10 +625,71 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
 
   return (
     <>
-      <ambientLight intensity={0.7} />
-      <directionalLight position={[5, 10, 7]} intensity={1.4} castShadow />
-      <directionalLight position={[-5, 5, -5]} intensity={0.5} />
-      <gridHelper args={[10, 20, '#3f3f46', '#27272a']} position={[0, -0.001, 0]} />
+      <color attach="background" args={['#0B0D10']} />
+      {/* Shading-aware lighting: Wireframe skips lights; Solid uses lightweight 3-point clay rig (no shadows) */}
+      {viewportShading === 'solid' && (
+        <>
+          <hemisphereLight args={['#e2e8f0', '#1e293b', 0.65]} />
+          <directionalLight position={[4, 8, 6]} intensity={1.35} />
+          <directionalLight position={[-5, 4, 2]} intensity={0.45} color="#cbd5e1" />
+          <directionalLight position={[0, 5, -6]} intensity={0.55} color="#93c5fd" />
+        </>
+      )}
+      {viewportShading === 'material' && (
+        <>
+          <ambientLight intensity={0.85} />
+          <hemisphereLight args={['#f8fafc', '#27272a', 0.9]} />
+        </>
+      )}
+      {viewportShading === 'rendered' && (
+        <>
+          {/* Procedural studio HDRI environment map (zero external fetch, crisp PBR reflections) */}
+          <Environment resolution={256} frames={1}>
+            {/* Overhead softbox */}
+            <Lightformer
+              form="rect"
+              intensity={2.2}
+              color="#ffffff"
+              scale={[8, 4, 1]}
+              position={[0, 6, 1]}
+              rotation={[Math.PI / 2, 0, 0]}
+            />
+            {/* Key light softbox (front-right) */}
+            <Lightformer
+              form="rect"
+              intensity={2.0}
+              color="#fff7ed"
+              scale={[5, 5, 1]}
+              position={[5, 3, 5]}
+              target={[0, 1, 0]}
+            />
+            {/* Cool rim softbox (back-left) */}
+            <Lightformer
+              form="rect"
+              intensity={2.4}
+              color="#bae6fd"
+              scale={[4, 6, 1]}
+              position={[-5, 3, -4]}
+              target={[0, 1, 0]}
+            />
+            {/* Subtle ground bounce */}
+            <Lightformer
+              form="ring"
+              intensity={0.7}
+              color="#334155"
+              scale={10}
+              position={[0, -3, 0]}
+              rotation={[-Math.PI / 2, 0, 0]}
+            />
+          </Environment>
+          <ambientLight intensity={0.45} />
+          <hemisphereLight args={['#f8fafc', '#1e293b', 0.7]} />
+          <directionalLight position={[5, 10, 7]} intensity={1.65} color="#fffaf0" />
+          <directionalLight position={[-5, 5, 3]} intensity={0.65} color="#e0f2fe" />
+          <directionalLight position={[0, 6, -6]} intensity={0.9} color="#93c5fd" />
+        </>
+      )}
+      <DotMatrixFloor />
 
       {loadedObject && (
         <primitive
@@ -330,9 +698,21 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
           onPointerDown={handleMeshPointerDown}
           onPointerUp={handleMeshPointerUp}
           onPointerMissed={handleMissed}
-          onPointerMove={(e: { point: THREE.Vector3 }) => {
+          onPointerMove={(e: { point: THREE.Vector3; clientX?: number; clientY?: number }) => {
             if (uiPhase !== 'rig' || !activeLandmark) return;
             setGhost(e.point.clone());
+            if (meshLoupeActiveRef.current) {
+              pendingPoint.current = e.point.clone();
+              const meta = LANDMARK_META[activeLandmark];
+              onLoupeChange({
+                active: true,
+                label: meta.label,
+                color: meta.color,
+                worldPos: e.point.clone(),
+                clientX: e.clientX ?? 0,
+                clientY: e.clientY ?? 0,
+              });
+            }
           }}
         />
       )}
@@ -360,17 +740,18 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
           orbitControlsRef={orbitControlsRef}
           showLivePreview={showLivePreview}
           onDraggingChange={onDraggingChange}
+          onLoupeChange={onLoupeChange}
         />
       )}
 
-      {/* Confirmed rig skeleton overlay (toggleable in Preview/Export; zero landmark clutter) */}
-      {fitResult && (stage === 'done' && testAnimation !== 'tpose' ? (
-        liveSkeletonHelper && showSkeleton ? (
-          <primitive object={liveSkeletonHelper} />
-        ) : null
-      ) : (
-        <SkeletonOverlay fitResult={fitResult} visible={showSkeleton} />
-      ))}
+      {/* Confirmed OpenPose-style skeleton overlay (tracks live animation when playing) */}
+      {fitResult && (
+        <SkeletonOverlay
+          fitResult={fitResult}
+          visible={showSkeleton}
+          live={stage === 'done' && !!skinnedMesh && testAnimation !== 'tpose'}
+        />
+      )}
 
       {/* Orbit stays live during placement unless user explicitly locks camera in Phase 1 */}
       <OrbitControls
@@ -379,10 +760,12 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange }: Sce
         minDistance={0.2}
         maxDistance={20}
         enabled={!isDraggingLandmark && !(uiPhase === 'rig' && lockCamera)}
+        onStart={() => setActiveCameraView('free')}
       />
       <GizmoHelper alignment="bottom-right" margin={[80, 80]}>
         <GizmoViewport axisColors={['#ef4444', '#22c55e', '#3b82f6']} labelColor="#ffffff" />
       </GizmoHelper>
+      <MagnifierCapture loupeRef={loupeRef} canvas2dRef={canvas2dRef} />
     </>
   );
 }
@@ -398,30 +781,113 @@ export function RiggerCanvas() {
   const backToRig          = useRiggerStore((s) => s.backToRig);
   const lockCamera         = useRiggerStore((s) => s.lockCamera);
   const setLockCamera      = useRiggerStore((s) => s.setLockCamera);
+  const activeCameraView   = useRiggerStore((s) => s.activeCameraView);
+  const enableMagnifier    = useRiggerStore((s) => s.enableMagnifier);
+  const setEnableMagnifier = useRiggerStore((s) => s.setEnableMagnifier);
   const fitResult          = useRiggerStore((s) => s.fitResult);
   const showSkeleton       = useRiggerStore((s) => s.showSkeleton);
   const showWeightMap      = useRiggerStore((s) => s.showWeightMap);
   const testAnimation      = useRiggerStore((s) => s.testAnimation);
+  const viewportShading    = useRiggerStore((s) => s.viewportShading);
+  const setViewportShading = useRiggerStore((s) => s.setViewportShading);
   const toggleSkeleton     = useRiggerStore((s) => s.toggleSkeleton);
   const toggleWeightMap    = useRiggerStore((s) => s.toggleWeightMap);
   const setTestAnimation   = useRiggerStore((s) => s.setTestAnimation);
   const activeLandmark     = useRiggerStore((s) => s.activeLandmark);
   const setActiveLandmark  = useRiggerStore((s) => s.setActiveLandmark);
-  const landmarks          = useRiggerStore((s) => s.landmarks);
-  const landmarkPreset     = useRiggerStore((s) => s.landmarkPreset);
-  const activeIds          = getLandmarkIdsForPreset(landmarkPreset);
+  const landmarks             = useRiggerStore((s) => s.landmarks);
+  const enabledOptionalGroups = useRiggerStore((s) => s.enabledOptionalGroups);
+  const activeIds             = getActiveLandmarkIds(enabledOptionalGroups);
   const placedInPreset     = activeIds.filter((id) => Boolean(landmarks[id])).length;
   const totalInPreset      = activeIds.length;
   const missFlash          = useRiggerStore((s) => s.landmarkMissFlash);
   const useSymmetry        = useRiggerStore((s) => s.useSymmetry);
 
+  const containerRef     = useRef<HTMLDivElement | null>(null);
+  const canvas2dRef      = useRef<HTMLCanvasElement | null>(null);
   const cameraSnapRef    = useRef<((preset: CameraViewPreset) => void) | null>(null);
   const meshTransformRef = useRef<((axis: 'x' | 'y' | 'z', deg: number) => void) | null>(null);
+  const [photoPose, setPhotoPose] = useState<ExtractedVrmPose | null>(null);
+  const [videoMedia, setVideoMedia] = useState<VideoMediaState | null>(null);
+  const videoPoseRef = useRef<VideoPoseFrame | null>(null);
+  const [photoPoseOptions, setPhotoPoseOptions] = useState<PoseSolveOptions>({ mirrorX: false, useDepth: true, smooth: true, backView: false });
+  const [photoPoseLoading, setPhotoPoseLoading] = useState(false);
+  const [photoPoseError, setPhotoPoseError] = useState<string | null>(null);
   const [dragInfo, setDragInfo] = useState<{ id: LandmarkId; shiftHeld: boolean } | null>(null);
+  const initialLoupe: LoupeState = {
+    active: false,
+    label: '',
+    color: '#0EA5E9',
+    worldPos: new THREE.Vector3(),
+    clientX: 0,
+    clientY: 0,
+  };
+  const loupeRef = useRef<LoupeState>(initialLoupe);
+  const loupeDomRef = useRef<LoupeDomHandles>({ root: null, dot: null, label: null, coords: null });
+
+  const handleLoupeChange = useCallback((next: LoupeState) => {
+    const allowed = useRiggerStore.getState().enableMagnifier;
+    const effective = allowed ? next : { ...next, active: false };
+    loupeRef.current = effective;
+    updateLoupeHudDom(loupeDomRef.current, effective, containerRef.current);
+  }, []);
 
   const handleDraggingChange = useCallback((id: LandmarkId | null, shiftHeld: boolean) => {
     setDragInfo(id ? { id, shiftHeld } : null);
   }, []);
+
+  const handlePhotoFileSelect = useCallback(async (file: File) => {
+    setPhotoPoseError(null);
+    if (file.type.startsWith('video/')) {
+      const url = URL.createObjectURL(file);
+      setPhotoPose((prev) => {
+        if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+        return null;
+      });
+      videoPoseRef.current = null;
+      setVideoMedia((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return { url, name: file.name };
+      });
+      setTestAnimation('photo');
+      return;
+    }
+
+    setPhotoPoseLoading(true);
+    try {
+      const extracted = await extractPoseFromImage(file);
+      setVideoMedia((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+      videoPoseRef.current = null;
+      setPhotoPose((prev) => {
+        if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+        return extracted;
+      });
+      setTestAnimation('photo');
+    } catch (err) {
+      setPhotoPoseError(err instanceof Error ? err.message : 'Pose detection failed');
+    } finally {
+      setPhotoPoseLoading(false);
+    }
+  }, [setTestAnimation]);
+
+  const handleClearPhotoPose = useCallback(() => {
+    setPhotoPose((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+    setVideoMedia((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+    videoPoseRef.current = null;
+    setPhotoPoseError(null);
+    if (useRiggerStore.getState().testAnimation === 'photo') {
+      setTestAnimation('tpose');
+    }
+  }, [setTestAnimation]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -439,16 +905,49 @@ export function RiggerCanvas() {
 
   return (
     <div
-      className="relative w-full h-full bg-zinc-950 select-none"
+      ref={containerRef}
+      className="relative w-full h-full bg-[#0B0D10] select-none"
       style={{ cursor: uiPhase === 'rig' && dragInfo ? 'grabbing' : uiPhase === 'rig' && activeLandmark ? 'crosshair' : 'default' }}
     >
-      <Canvas camera={{ position: [0, 1.2, 2.5], fov: 40 }} gl={{ antialias: true, alpha: false }} className="w-full h-full">
+      <Canvas key="canvas-pdb" camera={{ position: [0, 1.2, 2.5], fov: 40 }} gl={{ antialias: true, alpha: false, preserveDrawingBuffer: true }} className="w-full h-full">
         <SceneContent
           cameraSnapRef={cameraSnapRef}
           meshTransformRef={meshTransformRef}
           onDraggingChange={handleDraggingChange}
+          onLoupeChange={handleLoupeChange}
+          loupeRef={loupeRef}
+          canvas2dRef={canvas2dRef}
+          photoPose={photoPose}
+          videoPoseRef={videoPoseRef}
+          hasVideoMedia={Boolean(videoMedia)}
+          photoPoseOptions={photoPoseOptions}
         />
       </Canvas>
+
+      {/* Precision 6× magnifier loupe HUD (appears after >200ms marker drag/hold) */}
+      <MagnifierLoupeHud
+        canvas2dRef={canvas2dRef}
+        domHandlesRef={loupeDomRef}
+      />
+
+      {/* Right-side floating stack: Scene Outliner + Photo Pose Controller */}
+      <div className="absolute top-14 right-3 z-20 flex flex-col items-end gap-2 pointer-events-none">
+        <SceneOutliner />
+        <PhotoPosePanel
+          photoPose={photoPose}
+          videoMedia={videoMedia}
+          videoPoseRef={videoPoseRef}
+          loading={photoPoseLoading}
+          error={photoPoseError}
+          options={photoPoseOptions}
+          onSelectFile={handlePhotoFileSelect}
+          onClear={handleClearPhotoPose}
+          onOptionsChange={setPhotoPoseOptions}
+        />
+      </div>
+
+      {/* Per-bone Weight Inspector + live diffusion sliders (Preview mode when Weights active) */}
+      <WeightInspectorPanel />
 
       {/* Camera quick-snap bar + Phase 1 mesh rotation / cam lock controls */}
       {stage !== 'idle' && (
@@ -457,17 +956,79 @@ export function RiggerCanvas() {
             ['front', 'Front'],
             ['side',  'Side'],
             ['back',  'Back'],
-            ['fit',   'Fit'],
-          ] as const).map(([preset, label]) => (
-            <button
-              key={preset}
-              type="button"
-              onClick={() => cameraSnapRef.current?.(preset)}
-              className="min-h-[26px] px-2.5 py-1 rounded-md text-[10px] font-medium text-zinc-300 hover:text-white hover:bg-zinc-800 transition-colors"
-            >
-              {label}
-            </button>
-          ))}
+            ['top',   'Top'],
+          ] as const).map(([preset, label]) => {
+            const isActive = activeCameraView === preset;
+            return (
+              <button
+                key={preset}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => cameraSnapRef.current?.(preset)}
+                className={`min-h-[26px] px-2.5 py-1 rounded-md text-[10px] font-medium transition-colors ${
+                  isActive
+                    ? 'bg-sky-500 text-white shadow-[0_0_8px_rgba(14,165,233,0.4)]'
+                    : 'text-zinc-300 hover:text-white hover:bg-zinc-800'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+          <div className="h-4 w-px bg-zinc-700 mx-0.5" />
+          {/* Blender-style 4-mode Viewport Shading switcher */}
+          <div
+            className="flex items-center rounded-md p-0.5 gap-0.5"
+            style={{ background: '#12151A', border: '1px solid #222730' }}
+            role="group"
+            aria-label="Viewport Shading Mode"
+          >
+            {VIEWPORT_SHADING_MODES.map(({ id, tooltip }) => {
+              const active = viewportShading === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={tooltip}
+                  aria-pressed={active}
+                  onClick={() => setViewportShading(id as ViewportShadingMode)}
+                  className="flex items-center justify-center w-[26px] h-[24px] rounded transition-colors"
+                  style={{
+                    background: active ? '#0EA5E9' : 'transparent',
+                    color: active ? '#ffffff' : '#94a3b8',
+                  }}
+                >
+                  {id === 'wireframe' && (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2">
+                      <circle cx="8" cy="8" r="6" />
+                      <ellipse cx="8" cy="8" rx="3" ry="6" />
+                      <line x1="2" y1="8" x2="14" y2="8" />
+                    </svg>
+                  )}
+                  {id === 'solid' && (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                      <circle cx="8" cy="8" r="6" fill="currentColor" fillOpacity="0.9" />
+                      <circle cx="6" cy="6" r="2" fill={active ? '#bae6fd' : '#e2e8f0'} fillOpacity="0.6" />
+                    </svg>
+                  )}
+                  {id === 'material' && (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2">
+                      <circle cx="8" cy="8" r="6" />
+                      <path d="M8 2 A6 6 0 0 1 8 14 Z" fill="currentColor" fillOpacity="0.75" stroke="none" />
+                      <path d="M2 8 A6 6 0 0 1 8 2 L8 8 Z" fill="currentColor" fillOpacity="0.3" stroke="none" />
+                    </svg>
+                  )}
+                  {id === 'rendered' && (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                      <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.2" />
+                      <path d="M8 2 A6 6 0 0 0 8 14 Z" fill="currentColor" fillOpacity="0.85" />
+                      <circle cx="10.5" cy="5.5" r="1.5" fill="currentColor" fillOpacity="0.95" />
+                    </svg>
+                  )}
+                </button>
+              );
+            })}
+          </div>
           {uiPhase === 'rig' && stage !== 'done' && stage !== 'rigging' && (
             <>
               <div className="h-4 w-px bg-zinc-700 mx-0.5" />
@@ -508,17 +1069,28 @@ export function RiggerCanvas() {
               >
                 {lockCamera ? '🔒 Cam Locked' : '🔓 Lock Cam'}
               </button>
+              <button
+                type="button"
+                title={enableMagnifier ? 'Disable precision magnifier loupe' : 'Enable precision magnifier loupe when dragging markers'}
+                onClick={() => {
+                  const next = !enableMagnifier;
+                  setEnableMagnifier(next);
+                  if (!next) {
+                    const off = { ...loupeRef.current, active: false };
+                    loupeRef.current = off;
+                    updateLoupeHudDom(loupeDomRef.current, off, containerRef.current);
+                  }
+                }}
+                className={`min-h-[26px] px-2 py-1 rounded-md text-[10px] font-medium transition-colors ${
+                  enableMagnifier
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/50'
+                    : 'text-zinc-400 hover:text-white hover:bg-zinc-800'
+                }`}
+              >
+                🔍 Loupe
+              </button>
             </>
           )}
-        </div>
-      )}
-
-      {/* Phase 2 Preview — top-right compact step indicator */}
-      {uiPhase === 'preview' && (
-        <div className="hidden sm:flex absolute top-3 right-3 z-10 items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900/90 px-3 py-1.5 backdrop-blur-sm shadow-lg">
-          <div className="w-44">
-            <RiggerStepBar step={2} />
-          </div>
         </div>
       )}
 
@@ -528,7 +1100,7 @@ export function RiggerCanvas() {
           <div className="pointer-events-auto bg-zinc-900/95 border border-zinc-700/80 backdrop-blur-md rounded-2xl shadow-2xl px-3 py-2 flex flex-wrap items-center justify-center gap-2">
             {/* Test animation bar */}
             <div className="flex items-center gap-1 bg-zinc-950/70 p-1 rounded-xl border border-zinc-800">
-              {(['tpose', 'idle', 'walk', 'run'] as TestAnimationMode[]).map((mode) => (
+              {(['tpose', 'idle', 'walk', 'run', 'greeting', 'jump', 'wave', 'clap'] as TestAnimationMode[]).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -605,7 +1177,7 @@ export function RiggerCanvas() {
               style={{ background: LANDMARK_META[dragInfo.id].color }}
             />
             <span>
-              Dragging <strong className="text-white">{LANDMARK_META[dragInfo.id].label}</strong>
+              <strong className="text-white">{LANDMARK_META[dragInfo.id].label}</strong>
             </span>
             <span className="text-zinc-500">·</span>
             <span className={`text-[10px] ${useSymmetry ? 'text-sky-400' : 'text-zinc-400'}`}>

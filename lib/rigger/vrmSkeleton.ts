@@ -737,13 +737,52 @@ export const ALL_LANDMARK_IDS: readonly LandmarkId[] = [
   'rightAnkle',
 ] as const;
 
+export const CORE_LANDMARK_IDS: readonly LandmarkId[] = [
+  'headTop',
+  'neckBase',
+  'leftShoulder',
+  'rightShoulder',
+  'leftWrist',
+  'rightWrist',
+  'leftHip',
+  'rightHip',
+  'leftAnkle',
+  'rightAnkle',
+] as const;
+
+export type OptionalLandmarkGroup = 'elbows' | 'knees' | 'chin' | 'groin';
+
+export const OPTIONAL_LANDMARK_GROUPS: ReadonlyArray<{
+  id: OptionalLandmarkGroup;
+  label: string;
+  landmarks: readonly LandmarkId[];
+}> = [
+  { id: 'elbows', label: 'Elbows', landmarks: ['leftElbow', 'rightElbow'] },
+  { id: 'knees',  label: 'Knees',  landmarks: ['leftKnee', 'rightKnee'] },
+  { id: 'chin',   label: 'Chin',   landmarks: ['chin'] },
+  { id: 'groin',  label: 'Groin',  landmarks: ['groin'] },
+];
+
+/** Returns ordered active landmarks: 10 Core + any enabled optional groups. */
+export function getActiveLandmarkIds(
+  enabledOptionalGroups: readonly OptionalLandmarkGroup[],
+): LandmarkId[] {
+  const allowed = new Set<LandmarkId>(CORE_LANDMARK_IDS);
+  for (const group of OPTIONAL_LANDMARK_GROUPS) {
+    if (enabledOptionalGroups.includes(group.id)) {
+      for (const id of group.landmarks) allowed.add(id);
+    }
+  }
+  return ALL_LANDMARK_IDS.filter((id) => allowed.has(id));
+}
+
 const PRESET_14_IDS: readonly LandmarkId[] = ALL_LANDMARK_IDS.filter(
   (id) => !(DETAIL_LANDMARK_IDS as readonly string[]).includes(id),
 );
 
-/** Returns the ordered landmark list for a given placement preset ('8' | '14' | '16'). */
+/** Returns the ordered landmark list for a given placement preset ('8' [10 Core w/ wrists] | '14' | '16'). */
 export function getLandmarkIdsForPreset(preset: LandmarkPreset): readonly LandmarkId[] {
-  if (preset === '8') return LANDMARK_IDS;
+  if (preset === '8') return CORE_LANDMARK_IDS;
   if (preset === '14') return PRESET_14_IDS;
   return ALL_LANDMARK_IDS;
 }

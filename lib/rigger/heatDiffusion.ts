@@ -65,15 +65,119 @@ function sortSliceInPlace(arr: Uint32Array, start: number, end: number): void {
   arr.subarray(start, end).sort();
 }
 
+interface PositionWeldMap {
+  vertToWeld: Uint32Array;
+  weldToRep: Uint32Array;
+  uniqueCount: number;
+}
+
+/**
+ * Welds coincident vertices (e.g. non-indexed FBX triangles, UV seams, hard
+ * normals) by quantized 3D position (0.1 mm precision on a normalized mesh).
+ * Ensures all coincident vertices share identical adjacency and final smoothed
+ * bone weights so skinned meshes never tear apart along seams during animation.
+ */
+function buildPositionWeldMap(geometry: THREE.BufferGeometry): PositionWeldMap {
+  const posAttr = geometry.getAttribute('position');
+  const vertexCount = posAttr.count;
+  const vertToWeld = new Uint32Array(vertexCount);
+  const weldToRepBuf = new Uint32Array(vertexCount);
+  const map = new Map<string, number>();
+  let uniqueCount = 0;
+
+  for (let i = 0; i < vertexCount; i++) {
+    const qx = Math.round(posAttr.getX(i) * 1e4);
+    const qy = Math.round(posAttr.getY(i) * 1e4);
+    const qz = Math.round(posAttr.getZ(i) * 1e4);
+    const key = `${qx},${qy},${qz}`;
+    let id = map.get(key);
+    if (id === undefined) {
+      id = uniqueCount++;
+      map.set(key, id);
+      weldToRepBuf[id] = i;
+    }
+    vertToWeld[i] = id;
+  }
+
+  return {
+    vertToWeld,
+    weldToRep: weldToRepBuf.subarray(0, uniqueCount),
+    uniqueCount,
+  };
+}
+
+function gatherWeldedInputs(
+  rawIdx: Uint16Array,
+  rawWgt: Float32Array,
+  weldToRep: Uint32Array,
+  anchorStrength?: Float32Array,
+): { idx: Uint16Array; wgt: Float32Array; anchor?: Float32Array } {
+  const uniqueCount = weldToRep.length;
+  const idx = new Uint16Array(uniqueCount * 4);
+  const wgt = new Float32Array(uniqueCount * 4);
+  const anchor = anchorStrength ? new Float32Array(uniqueCount) : undefined;
+
+  for (let w = 0; w < uniqueCount; w++) {
+    const rep = weldToRep[w]!;
+    const src4 = rep * 4;
+    const dst4 = w * 4;
+    idx[dst4]     = rawIdx[src4]!;
+    idx[dst4 + 1] = rawIdx[src4 + 1]!;
+    idx[dst4 + 2] = rawIdx[src4 + 2]!;
+    idx[dst4 + 3] = rawIdx[src4 + 3]!;
+    wgt[dst4]     = rawWgt[src4]!;
+    wgt[dst4 + 1] = rawWgt[src4 + 1]!;
+    wgt[dst4 + 2] = rawWgt[src4 + 2]!;
+    wgt[dst4 + 3] = rawWgt[src4 + 3]!;
+    if (anchor && anchorStrength) {
+      anchor[w] = anchorStrength[rep]!;
+    }
+  }
+
+  return { idx, wgt, anchor };
+}
+
+function scatterWeldedOutputs(
+  weldIdx: Uint16Array,
+  weldWgt: Float32Array,
+  vertToWeld: Uint32Array,
+): { skinIndex: Uint16Array; skinWeight: Float32Array } {
+  const vertexCount = vertToWeld.length;
+  const skinIndex = new Uint16Array(vertexCount * 4);
+  const skinWeight = new Float32Array(vertexCount * 4);
+
+  for (let v = 0; v < vertexCount; v++) {
+    const w4 = vertToWeld[v]! * 4;
+    const v4 = v * 4;
+    skinIndex[v4]     = weldIdx[w4]!;
+    skinIndex[v4 + 1] = weldIdx[w4 + 1]!;
+    skinIndex[v4 + 2] = weldIdx[w4 + 2]!;
+    skinIndex[v4 + 3] = weldIdx[w4 + 3]!;
+    skinWeight[v4]     = weldWgt[w4]!;
+    skinWeight[v4 + 1] = weldWgt[w4 + 1]!;
+    skinWeight[v4 + 2] = weldWgt[w4 + 2]!;
+    skinWeight[v4 + 3] = weldWgt[w4 + 3]!;
+  }
+
+  return { skinIndex, skinWeight };
+}
+
 /**
  * Builds deduplicated vertex edge-adjacency using flat typed arrays.
+ * When `vertToWeld` / `weldedCount` are provided, edges are mapped into welded
+ * vertex space so coincident seam/non-indexed vertices share neighbours.
  */
-export function buildAdjacency(geometry: THREE.BufferGeometry): Adjacency {
+export function buildAdjacency(
+  geometry: THREE.BufferGeometry,
+  vertToWeld?: Uint32Array,
+  weldedCount?: number,
+): Adjacency {
   const posAttr = geometry.getAttribute('position');
   if (!posAttr) {
     throw new Error('[heatDiffusion] Geometry has no position attribute.');
   }
-  const vertexCount = posAttr.count;
+  const rawVertexCount = posAttr.count;
+  const vertexCount = weldedCount ?? rawVertexCount;
   const deg = new Uint32Array(vertexCount);
   const index = geometry.index;
 
@@ -81,30 +185,25 @@ export function buildAdjacency(geometry: THREE.BufferGeometry): Adjacency {
   if (index !== null) {
     const idx = index.array;
     for (let f = 0; f + 2 < idx.length; f += 3) {
-      const a = idx[f]!;
-      const b = idx[f + 1]!;
-      const c = idx[f + 2]!;
-      if (a < vertexCount && b < vertexCount && a !== b) {
-        deg[a]!++;
-        deg[b]!++;
-      }
-      if (b < vertexCount && c < vertexCount && b !== c) {
-        deg[b]!++;
-        deg[c]!++;
-      }
-      if (c < vertexCount && a < vertexCount && c !== a) {
-        deg[c]!++;
-        deg[a]!++;
-      }
+      const ra = idx[f]!;
+      const rb = idx[f + 1]!;
+      const rc = idx[f + 2]!;
+      if (ra >= rawVertexCount || rb >= rawVertexCount || rc >= rawVertexCount) continue;
+      const a = vertToWeld ? vertToWeld[ra]! : ra;
+      const b = vertToWeld ? vertToWeld[rb]! : rb;
+      const c = vertToWeld ? vertToWeld[rc]! : rc;
+      if (a !== b) { deg[a]!++; deg[b]!++; }
+      if (b !== c) { deg[b]!++; deg[c]!++; }
+      if (c !== a) { deg[c]!++; deg[a]!++; }
     }
   } else {
-    for (let f = 0; f + 2 < vertexCount; f += 3) {
-      const a = f;
-      const b = f + 1;
-      const c = f + 2;
-      deg[a]! += 2;
-      deg[b]! += 2;
-      deg[c]! += 2;
+    for (let f = 0; f + 2 < rawVertexCount; f += 3) {
+      const a = vertToWeld ? vertToWeld[f]! : f;
+      const b = vertToWeld ? vertToWeld[f + 1]! : f + 1;
+      const c = vertToWeld ? vertToWeld[f + 2]! : f + 2;
+      if (a !== b) { deg[a]!++; deg[b]!++; }
+      if (b !== c) { deg[b]!++; deg[c]!++; }
+      if (c !== a) { deg[c]!++; deg[a]!++; }
     }
   }
 
@@ -123,33 +222,43 @@ export function buildAdjacency(geometry: THREE.BufferGeometry): Adjacency {
   if (index !== null) {
     const idx = index.array;
     for (let f = 0; f + 2 < idx.length; f += 3) {
-      const a = idx[f]!;
-      const b = idx[f + 1]!;
-      const c = idx[f + 2]!;
-      if (a < vertexCount && b < vertexCount && a !== b) {
+      const ra = idx[f]!;
+      const rb = idx[f + 1]!;
+      const rc = idx[f + 2]!;
+      if (ra >= rawVertexCount || rb >= rawVertexCount || rc >= rawVertexCount) continue;
+      const a = vertToWeld ? vertToWeld[ra]! : ra;
+      const b = vertToWeld ? vertToWeld[rb]! : rb;
+      const c = vertToWeld ? vertToWeld[rc]! : rc;
+      if (a !== b) {
         rawTargets[writePtr[a]!++] = b;
         rawTargets[writePtr[b]!++] = a;
       }
-      if (b < vertexCount && c < vertexCount && b !== c) {
+      if (b !== c) {
         rawTargets[writePtr[b]!++] = c;
         rawTargets[writePtr[c]!++] = b;
       }
-      if (c < vertexCount && a < vertexCount && c !== a) {
+      if (c !== a) {
         rawTargets[writePtr[c]!++] = a;
         rawTargets[writePtr[a]!++] = c;
       }
     }
   } else {
-    for (let f = 0; f + 2 < vertexCount; f += 3) {
-      const a = f;
-      const b = f + 1;
-      const c = f + 2;
-      rawTargets[writePtr[a]!++] = b;
-      rawTargets[writePtr[b]!++] = a;
-      rawTargets[writePtr[b]!++] = c;
-      rawTargets[writePtr[c]!++] = b;
-      rawTargets[writePtr[c]!++] = a;
-      rawTargets[writePtr[a]!++] = c;
+    for (let f = 0; f + 2 < rawVertexCount; f += 3) {
+      const a = vertToWeld ? vertToWeld[f]! : f;
+      const b = vertToWeld ? vertToWeld[f + 1]! : f + 1;
+      const c = vertToWeld ? vertToWeld[f + 2]! : f + 2;
+      if (a !== b) {
+        rawTargets[writePtr[a]!++] = b;
+        rawTargets[writePtr[b]!++] = a;
+      }
+      if (b !== c) {
+        rawTargets[writePtr[b]!++] = c;
+        rawTargets[writePtr[c]!++] = b;
+      }
+      if (c !== a) {
+        rawTargets[writePtr[c]!++] = a;
+        rawTargets[writePtr[a]!++] = c;
+      }
     }
   }
 
@@ -432,15 +541,24 @@ export function diffuseWeights(
   const onProgress = options.onProgress;
 
   const { vertexCount, skinIndex: rawIdx, skinWeight: rawWgt } = rawResult;
-  const adjacency = buildAdjacency(geometry);
-  const ws = createWorkspace(rawIdx, rawWgt, vertexCount);
+  const weld = buildPositionWeldMap(geometry);
+  const useWeld = weld.uniqueCount < vertexCount;
+  const activeCount = useWeld ? weld.uniqueCount : vertexCount;
+  const adjacency = useWeld
+    ? buildAdjacency(geometry, weld.vertToWeld, weld.uniqueCount)
+    : buildAdjacency(geometry);
+
+  const gathered = useWeld
+    ? gatherWeldedInputs(rawIdx, rawWgt, weld.weldToRep, anchorStrength)
+    : { idx: rawIdx, wgt: rawWgt, anchor: anchorStrength };
+  const ws = createWorkspace(gathered.idx, gathered.wgt, activeCount);
 
   const CONVERGE_THRESHOLD = 5e-5;
   let iterationsRun = 0;
   let finalMaxDelta = 0;
 
   for (let iter = 0; iter < iterations; iter++) {
-    finalMaxDelta = stepVertexRange(0, vertexCount, ws, adjacency, lambda, anchorStrength);
+    finalMaxDelta = stepVertexRange(0, activeCount, ws, adjacency, lambda, gathered.anchor);
     swapWorkspaceBuffers(ws);
     iterationsRun++;
 
@@ -448,7 +566,10 @@ export function diffuseWeights(
     if (finalMaxDelta < CONVERGE_THRESHOLD) break;
   }
 
-  const { skinIndex, skinWeight } = packWorkspace(ws, vertexCount, maxInfluences, minWeight);
+  const packed = packWorkspace(ws, activeCount, maxInfluences, minWeight);
+  const { skinIndex, skinWeight } = useWeld
+    ? scatterWeldedOutputs(packed.skinIndex, packed.skinWeight, weld.vertToWeld)
+    : packed;
   return { skinIndex, skinWeight, vertexCount, iterationsRun, finalMaxDelta };
 }
 
@@ -481,8 +602,17 @@ export async function diffuseWeightsAsync(
   const onProgress = options.onProgress;
 
   const { vertexCount, skinIndex: rawIdx, skinWeight: rawWgt } = rawResult;
-  const adjacency = buildAdjacency(geometry);
-  const ws = createWorkspace(rawIdx, rawWgt, vertexCount);
+  const weld = buildPositionWeldMap(geometry);
+  const useWeld = weld.uniqueCount < vertexCount;
+  const activeCount = useWeld ? weld.uniqueCount : vertexCount;
+  const adjacency = useWeld
+    ? buildAdjacency(geometry, weld.vertToWeld, weld.uniqueCount)
+    : buildAdjacency(geometry);
+
+  const gathered = useWeld
+    ? gatherWeldedInputs(rawIdx, rawWgt, weld.weldToRep, anchorStrength)
+    : { idx: rawIdx, wgt: rawWgt, anchor: anchorStrength };
+  const ws = createWorkspace(gathered.idx, gathered.wgt, activeCount);
 
   const CONVERGE_THRESHOLD = 5e-5;
   const CHUNK_VERTS = 25000;
@@ -491,13 +621,13 @@ export async function diffuseWeightsAsync(
 
   for (let iter = 0; iter < iterations; iter++) {
     let iterMaxDelta = 0;
-    for (let start = 0; start < vertexCount; start += CHUNK_VERTS) {
+    for (let start = 0; start < activeCount; start += CHUNK_VERTS) {
       await new Promise<void>((r) => setTimeout(r, 0));
-      const end = Math.min(vertexCount, start + CHUNK_VERTS);
-      const chunkMax = stepVertexRange(start, end, ws, adjacency, lambda, anchorStrength);
+      const end = Math.min(activeCount, start + CHUNK_VERTS);
+      const chunkMax = stepVertexRange(start, end, ws, adjacency, lambda, gathered.anchor);
       if (chunkMax > iterMaxDelta) iterMaxDelta = chunkMax;
       if (onProgress) {
-        onProgress((iter + end / Math.max(1, vertexCount)) / iterations);
+        onProgress((iter + end / Math.max(1, activeCount)) / iterations);
       }
     }
 
@@ -508,7 +638,10 @@ export async function diffuseWeightsAsync(
     if (finalMaxDelta < CONVERGE_THRESHOLD) break;
   }
 
-  const { skinIndex, skinWeight } = packWorkspace(ws, vertexCount, maxInfluences, minWeight);
+  const packed = packWorkspace(ws, activeCount, maxInfluences, minWeight);
+  const { skinIndex, skinWeight } = useWeld
+    ? scatterWeldedOutputs(packed.skinIndex, packed.skinWeight, weld.vertToWeld)
+    : packed;
   return { skinIndex, skinWeight, vertexCount, iterationsRun, finalMaxDelta };
 }
 

@@ -14,9 +14,19 @@ import type { RigBoneName } from '@/lib/rigger/vrmSkeleton';
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type ExportTarget = 'vrm' | 'unity' | 'ue5';
+export type ExportTarget =
+  | 'vrm'
+  | 'vrm0'
+  | 'ue5'
+  | 'unity'
+  | 'rigify'
+  | 'mocap'
+  | 'non-humanoid';
 
 export interface EngineProfile {
+  id: ExportTarget;
+  /** Whether this skeleton type is currently implemented. */
+  supported: boolean;
   id: ExportTarget;
   /** Full display label for export panel. */
   label: string;
@@ -248,13 +258,24 @@ const UE5_BONE_MAP: Record<RigBoneName, string> = {
 // Export target registry
 // ─────────────────────────────────────────────────────────────────────────────
 
-export const EXPORT_TARGETS: readonly ExportTarget[] = ['vrm', 'unity', 'ue5'] as const;
+export const EXPORT_TARGETS: readonly ExportTarget[] = [
+  'vrm',
+  'vrm0',
+  'ue5',
+  'unity',
+  'rigify',
+  'mocap',
+  'non-humanoid',
+] as const;
+
+const EMPTY_BONE_MAP = {} as Readonly<Record<RigBoneName, string>>;
 
 export const ENGINE_PROFILES: Readonly<Record<ExportTarget, EngineProfile>> = {
   vrm: {
     id: 'vrm',
-    label: 'VRM / Blender',
-    shortLabel: 'VRM / Blender',
+    supported: true,
+    label: 'VRM 1.0 / Blender',
+    shortLabel: 'VRM 1.0',
     badgeText: 'VRM 1.0',
     rootBoneLabel: 'hips',
     unitLabel: 'm (1×)',
@@ -265,24 +286,26 @@ export const ENGINE_PROFILES: Readonly<Record<ExportTarget, EngineProfile>> = {
     scaleFactor: 1,
     unitScaleFactor: 100,
   },
-  unity: {
-    id: 'unity',
-    label: 'Unity Humanoid',
-    shortLabel: 'Unity',
-    badgeText: 'Unity',
-    rootBoneLabel: 'Hips',
-    unitLabel: 'm (1×)',
-    importHint: 'Set Rig → Animation Type = Humanoid in Unity Inspector; PascalCase bones auto-map green.',
-    fbxSuffixTag: 'unity',
-    boneNames: UNITY_BONE_MAP,
+  vrm0: {
+    id: 'vrm0',
+    supported: false,
+    label: 'VRM 0.x',
+    shortLabel: 'VRM 0.x',
+    badgeText: 'VRM 0.x',
+    rootBoneLabel: '—',
+    unitLabel: 'Empty',
+    importHint: 'Not supported yet — empty skeleton template.',
+    fbxSuffixTag: 'rigged',
+    boneNames: EMPTY_BONE_MAP,
     addRootBone: false,
     scaleFactor: 1,
     unitScaleFactor: 100,
   },
   ue5: {
     id: 'ue5',
-    label: 'Unreal Engine 5',
-    shortLabel: 'UE5',
+    supported: true,
+    label: 'UE5 Manny/Quinn',
+    shortLabel: 'UE5 Manny/Quinn',
     badgeText: 'UE5',
     rootBoneLabel: 'root → pelvis',
     unitLabel: 'cm (100×)',
@@ -292,6 +315,66 @@ export const ENGINE_PROFILES: Readonly<Record<ExportTarget, EngineProfile>> = {
     addRootBone: true,
     scaleFactor: 100,
     unitScaleFactor: 1,
+  },
+  unity: {
+    id: 'unity',
+    supported: true,
+    label: 'Unity Mecanim',
+    shortLabel: 'Mecanim',
+    badgeText: 'Mecanim',
+    rootBoneLabel: 'Hips',
+    unitLabel: 'm (1×)',
+    importHint: 'Set Rig → Animation Type = Humanoid in Unity Inspector; PascalCase bones auto-map green.',
+    fbxSuffixTag: 'unity',
+    boneNames: UNITY_BONE_MAP,
+    addRootBone: false,
+    scaleFactor: 1,
+    unitScaleFactor: 100,
+  },
+  rigify: {
+    id: 'rigify',
+    supported: false,
+    label: 'Blender Rigify',
+    shortLabel: 'Rigify',
+    badgeText: 'Rigify',
+    rootBoneLabel: '—',
+    unitLabel: 'Empty',
+    importHint: 'Not supported yet — empty skeleton template.',
+    fbxSuffixTag: 'rigged',
+    boneNames: EMPTY_BONE_MAP,
+    addRootBone: false,
+    scaleFactor: 1,
+    unitScaleFactor: 100,
+  },
+  mocap: {
+    id: 'mocap',
+    supported: false,
+    label: 'Mocap Standards',
+    shortLabel: 'Mocap',
+    badgeText: 'Mocap',
+    rootBoneLabel: '—',
+    unitLabel: 'Empty',
+    importHint: 'Not supported yet — empty skeleton template.',
+    fbxSuffixTag: 'rigged',
+    boneNames: EMPTY_BONE_MAP,
+    addRootBone: false,
+    scaleFactor: 1,
+    unitScaleFactor: 100,
+  },
+  'non-humanoid': {
+    id: 'non-humanoid',
+    supported: false,
+    label: 'Non-humanoid',
+    shortLabel: 'Non-humanoid',
+    badgeText: 'Non-humanoid',
+    rootBoneLabel: '—',
+    unitLabel: 'Empty',
+    importHint: 'Not supported yet — empty skeleton template.',
+    fbxSuffixTag: 'rigged',
+    boneNames: EMPTY_BONE_MAP,
+    addRootBone: false,
+    scaleFactor: 1,
+    unitScaleFactor: 100,
   },
 };
 

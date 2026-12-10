@@ -267,7 +267,7 @@ export function ExportPanel() {
       </label>
       <button
         type="button"
-        disabled={busyAction !== null}
+        disabled={busyAction !== null || !activeProfile.supported}
         onClick={handleDownloadGlb}
         className="w-full min-h-[34px] py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
       >
@@ -300,7 +300,7 @@ export function ExportPanel() {
       </p>
       <button
         type="button"
-        disabled={busyAction !== null}
+        disabled={busyAction !== null || !activeProfile.supported}
         onClick={handleDownloadFbxSkeleton}
         className="w-full min-h-[34px] py-2 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
       >
@@ -460,7 +460,7 @@ export function ExportPanel() {
         <div className="flex flex-col gap-1.5 border-t border-zinc-800 pt-2">
           <span className="text-[10px] text-zinc-400 uppercase tracking-wider">Viewport Preview</span>
           <div className="grid grid-cols-4 gap-1">
-            {(['tpose', 'idle', 'walk', 'run'] as TestAnimationMode[]).map((mode) => (
+            {(['tpose', 'idle', 'walk', 'run', 'greeting', 'jump', 'wave', 'clap'] as TestAnimationMode[]).map((mode) => (
               <button
                 key={mode}
                 type="button"

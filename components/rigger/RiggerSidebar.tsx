@@ -5,10 +5,10 @@ import { useRef } from 'react';
 import { useRiggerStore, areAllLandmarksSet } from '@/lib/rigger/store';
 import {
   LANDMARK_IDS,
-  getLandmarkIdsForPreset,
+  OPTIONAL_LANDMARK_GROUPS,
+  getActiveLandmarkIds,
   type LandmarkId,
   type LandmarkMap,
-  type LandmarkPreset,
 } from '@/lib/rigger/vrmSkeleton';
 import { LANDMARK_META } from '@/components/rigger/LandmarkEditor';
 import { ExportPanel } from '@/components/rigger/ExportPanel';
@@ -18,45 +18,6 @@ import { fitSkeletonToLandmarks, estimateLandmarksFromBounds, validateLandmarks 
 import { transferWeightsAsync } from '@/lib/rigger/weightTransfer';
 import { diffuseWeightsAsync } from '@/lib/rigger/heatDiffusion';
 
-// ── Step indicator ────────────────────────────────────────────────────────────
-
-function StepDot({ n, active, done }: { n: number; active: boolean; done: boolean }) {
-  return (
-    <div className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold border-2 transition-all ${
-      done  ? 'bg-emerald-500 border-emerald-500 text-white' :
-      active ? 'bg-sky-500 border-sky-400 text-white shadow-[0_0_10px_rgba(14,165,233,0.5)]' :
-               'bg-zinc-800 border-zinc-700 text-zinc-500'
-    }`}>
-      {done ? '✓' : n}
-    </div>
-  );
-}
-
-export function RiggerStepBar({ step }: { step: 1 | 2 | 3 }) {
-  const steps = ['Rig', 'Preview', 'Export'];
-  return (
-    <div className="flex items-center gap-1 px-1">
-      {steps.map((label, i) => {
-        const n = (i + 1) as 1 | 2 | 3;
-        const done   = step > n;
-        const active = step === n;
-        return (
-          <div key={n} className="flex items-center gap-1 flex-1">
-            <div className="flex flex-col items-center gap-0.5 min-w-0">
-              <StepDot n={n} active={active} done={done} />
-              <span className={`text-[10px] font-medium truncate max-w-[68px] text-center ${
-                active ? 'text-sky-300' : done ? 'text-emerald-400' : 'text-zinc-500'
-              }`}>{label}</span>
-            </div>
-            {i < steps.length - 1 && (
-              <div className={`flex-1 h-px mb-3 ${done ? 'bg-emerald-500' : 'bg-zinc-700'}`} />
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
 
 // ── Main component ────────────────────────────────────────────────────────────
 
@@ -70,7 +31,8 @@ export function RiggerSidebar() {
   const meshGeometry          = useRiggerStore((s) => s.meshGeometry);
   const meshBbox              = useRiggerStore((s) => s.meshBbox);
   const landmarks             = useRiggerStore((s) => s.landmarks);
-  const landmarkPreset        = useRiggerStore((s) => s.landmarkPreset);
+  const enabledOptionalGroups = useRiggerStore((s) => s.enabledOptionalGroups);
+  const toggleOptionalGroup   = useRiggerStore((s) => s.toggleOptionalGroup);
   const landmarkMode          = useRiggerStore((s) => s.landmarkMode);
   const activeLandmark        = useRiggerStore((s) => s.activeLandmark);
   const progress              = useRiggerStore((s) => s.progress);
@@ -86,7 +48,6 @@ export function RiggerSidebar() {
   // Store actions
   const setMeshFile        = useRiggerStore((s) => s.setMeshFile);
   const setLandmark        = useRiggerStore((s) => s.setLandmark);
-  const setLandmarkPreset  = useRiggerStore((s) => s.setLandmarkPreset);
   const clearLandmarks     = useRiggerStore((s) => s.clearLandmarks);
   const deleteLandmark     = useRiggerStore((s) => s.deleteLandmark);
   const setActiveLandmark  = useRiggerStore((s) => s.setActiveLandmark);
@@ -106,11 +67,9 @@ export function RiggerSidebar() {
   const setOption          = useRiggerStore((s) => s.setOption);
   const reset              = useRiggerStore((s) => s.reset);
 
-  const phaseStep: 1 | 2 | 3 =
-    uiPhase === 'export' ? 3 : uiPhase === 'preview' ? 2 : 1;
   const activeProfile = getEngineProfile(exportTarget);
 
-  const activeLandmarkIds = getLandmarkIdsForPreset(landmarkPreset);
+  const activeLandmarkIds = getActiveLandmarkIds(enabledOptionalGroups);
   const placedActiveCount = activeLandmarkIds.filter((id) => Boolean(landmarks[id])).length;
   const totalActiveCount  = activeLandmarkIds.length;
   const coreSet           = areAllLandmarksSet(landmarks);
@@ -148,11 +107,14 @@ export function RiggerSidebar() {
     const estimated = estimateLandmarksFromBounds({
       boundingBox: meshBbox,
       positionBuffer,
-      preset: landmarkPreset,
+      preset: '16',
     });
     clearLandmarks();
+    const activeSet = new Set(activeLandmarkIds);
     for (const [id, vec] of Object.entries(estimated)) {
-      if (vec) setLandmark(id as LandmarkId, vec);
+      if (vec && activeSet.has(id as LandmarkId)) {
+        setLandmark(id as LandmarkId, vec);
+      }
     }
     confirmLandmarks();
   };
@@ -220,11 +182,6 @@ export function RiggerSidebar() {
         </div>
       </div>
 
-      {/* ── 3-Phase Step Bar (Rig → Preview → Export) ──────────────────────── */}
-      <div className="px-3 py-3 border-b border-zinc-800 flex-shrink-0">
-        <RiggerStepBar step={phaseStep} />
-      </div>
-
       {/* ── Scrollable body ────────────────────────────────────────────────── */}
       <div className="flex-1 overflow-y-auto scrollbar-none flex flex-col gap-3 p-4">
 
@@ -271,7 +228,7 @@ export function RiggerSidebar() {
                   meshFile ? 'border-emerald-500/50 bg-emerald-950/20' : 'border-zinc-700 hover:border-zinc-500 bg-zinc-900/50'
                 }`}
               >
-                <input ref={fileInputRef} type="file" accept=".glb,.gltf,.obj" onChange={handleFileChange} className="hidden" />
+                <input ref={fileInputRef} type="file" accept=".glb,.gltf,.obj,.fbx" onChange={handleFileChange} className="hidden" />
                 {meshFile ? (
                   <div className="flex items-center justify-center gap-2">
                     <span className="text-lg">📦</span>
@@ -283,7 +240,7 @@ export function RiggerSidebar() {
                   <div className="flex flex-col items-center gap-1.5">
                     <span className="text-3xl text-zinc-500">📥</span>
                     <div className="font-semibold text-zinc-300 text-xs">Drop Humanoid Mesh Here</div>
-                    <div className="text-[10px] text-zinc-500">GLB, GLTF or OBJ</div>
+                    <div className="text-[10px] text-zinc-500">GLB, GLTF, OBJ or FBX</div>
                   </div>
                 )}
               </div>
@@ -310,28 +267,6 @@ export function RiggerSidebar() {
                 </div>
 
                 <div className="px-3 pb-3 flex flex-col gap-2.5">
-                  {/* Landmark count preset selector */}
-                  <div className="flex bg-zinc-900 rounded-lg p-0.5 text-[10px] border border-zinc-800">
-                    {([
-                      ['8', '8 Core'],
-                      ['14', '14 Limbs'],
-                      ['16', '16 + Detail'],
-                    ] as [LandmarkPreset, string][]).map(([preset, label]) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setLandmarkPreset(preset)}
-                        className={`flex-1 min-h-[26px] py-1 px-1.5 rounded-md transition-colors font-medium ${
-                          landmarkPreset === preset
-                            ? 'bg-zinc-700 text-white shadow-sm'
-                            : 'text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
                   {/* Mode toggle */}
                   <div className="flex bg-zinc-900 rounded-lg p-0.5 text-[10px] border border-zinc-800">
                     <button
@@ -366,12 +301,10 @@ export function RiggerSidebar() {
                   {landmarkMode === 'auto' ? (
                     <div className="flex flex-col gap-2">
                       <p className="text-[10px] text-zinc-400 leading-relaxed">
-                        Estimates {totalActiveCount} anatomical points (
-                        {landmarkPreset === '8'
-                          ? 'core joints'
-                          : landmarkPreset === '14'
-                          ? 'core + elbows, wrists & knees'
-                          : 'core, limbs + chin & groin'}
+                        Estimates {totalActiveCount} anatomical points (10 core
+                        {enabledOptionalGroups.length > 0
+                          ? ` + ${enabledOptionalGroups.join(', ')}`
+                          : ''}
                         ) from mesh geometry and symmetry.
                       </p>
                       <button
@@ -509,6 +442,37 @@ export function RiggerSidebar() {
                       />
                     ))}
                   </div>
+
+                  {/* Modular "+ Add More Joints" toggles */}
+                  <div className="pt-1.5 border-t border-zinc-800/70">
+                    <div className="text-[9.5px] font-medium uppercase tracking-wider text-zinc-500 mb-1.5">
+                      Add More Joints
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {OPTIONAL_LANDMARK_GROUPS.map((group) => {
+                        const enabled = enabledOptionalGroups.includes(group.id);
+                        return (
+                          <button
+                            key={group.id}
+                            type="button"
+                            onClick={() => toggleOptionalGroup(group.id)}
+                            className={`px-2 py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                              enabled
+                                ? 'bg-sky-500/20 border-sky-500/60 text-sky-300 hover:bg-sky-500/30'
+                                : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700'
+                            }`}
+                            title={
+                              enabled
+                                ? `Remove ${group.label} markers`
+                                : `Add ${group.label} markers`
+                            }
+                          >
+                            {enabled ? `✓ ${group.label} ×` : `+ ${group.label}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -521,17 +485,6 @@ export function RiggerSidebar() {
                 </span>
 
                 <TargetEngineSelector variant="compact" />
-
-                <div className="flex flex-col gap-1 border-t border-zinc-800 pt-2">
-                  <label className="text-[10px] text-zinc-400">Character Name</label>
-                  <input
-                    type="text"
-                    value={characterName}
-                    onChange={(e) => setCharacterName(e.target.value)}
-                    placeholder="Character"
-                    className="min-h-[30px] bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 text-xs focus:outline-none focus:border-sky-500"
-                  />
-                </div>
 
                 <div className="border-t border-zinc-800 pt-2 flex flex-col gap-1.5">
                   <label className="min-h-[24px] flex items-center justify-between cursor-pointer">
@@ -563,35 +516,6 @@ export function RiggerSidebar() {
                       className="accent-sky-500 h-3.5 w-3.5"
                     />
                   </label>
-                </div>
-
-                <div className="border-t border-zinc-800 pt-2 flex flex-col gap-2">
-                  <div className="flex justify-between text-[10px]">
-                    <span className="text-zinc-300">Diffusion Passes</span>
-                    <span className="font-mono text-zinc-400">{diffuseIterations}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1}
-                    max={8}
-                    value={diffuseIterations}
-                    onChange={(e) => setOption('diffuseIterations', Number(e.target.value))}
-                    className="accent-sky-500 h-1 bg-zinc-700 rounded-lg cursor-pointer"
-                  />
-
-                  <div className="flex justify-between text-[10px] mt-1">
-                    <span className="text-zinc-300">Bilateral Symmetry</span>
-                    <span className="font-mono text-zinc-400">{(bilateralStrength * 100).toFixed(0)}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={bilateralStrength}
-                    onChange={(e) => setOption('bilateralStrength', Number(e.target.value))}
-                    className="accent-sky-500 h-1 bg-zinc-700 rounded-lg cursor-pointer"
-                  />
                 </div>
               </div>
             )}
