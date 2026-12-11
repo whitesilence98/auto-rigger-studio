@@ -503,7 +503,7 @@ export async function transferWeightsGeodesicAsync(
       const cur = heap.popVal();
       if (curD > dist[cur]!) continue;
 
-      insertTop4(topIdx, topDist, cur, bone.boneIndex, curD);
+      insertTop4(topIdx, topDist, cur, bone.index, curD);
 
       const z = (cur / strideZ) | 0;
       const rem = cur - z * strideZ;
