@@ -44,6 +44,9 @@ export function RiggerSidebar() {
   const bilateralStrength     = useRiggerStore((s) => s.bilateralStrength);
   const requiredBonesOnly     = useRiggerStore((s) => s.requiredBonesOnly);
   const includeSecondaryBones = useRiggerStore((s) => s.includeSecondaryBones);
+  const visibilityGating = useRiggerStore((s) => s.visibilityGating);
+  const weightMethod     = useRiggerStore((s) => s.weightMethod);
+  const voxelResolution  = useRiggerStore((s) => s.voxelResolution);
 
   // Store actions
   const setMeshFile        = useRiggerStore((s) => s.setMeshFile);
@@ -88,16 +91,22 @@ export function RiggerSidebar() {
   const canRig = coreSet && landmarkWarnings.length === 0 && Boolean(meshGeometry);
 
   // ── File handlers ──────────────────────────────────────────────────────────
-  const handleFile = (file: File) => {
-    setMeshFile(file);
-    if (!characterName) setCharacterName(file.name.replace(/\.[^/.]+$/, '') || 'Character');
+  const MESH_EXTENSIONS = ['.glb', '.gltf', '.obj', '.fbx'];
+  const handleFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    const meshFile = files.find((f) =>
+      MESH_EXTENSIONS.some((ext) => f.name.toLowerCase().endsWith(ext)),
+    ) ?? files[0]!;
+    const sideFiles = files.filter((f) => f !== meshFile);
+    setMeshFile(meshFile, sideFiles);
+    if (!characterName) setCharacterName(meshFile.name.replace(/\.[^/.]+$/, '') || 'Character');
   };
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0]; if (f) handleFile(f);
+    const files = Array.from(e.target.files ?? []); if (files.length) handleFiles(files);
   };
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    const f = e.dataTransfer.files?.[0]; if (f) handleFile(f);
+    const files = Array.from(e.dataTransfer.files ?? []); if (files.length) handleFiles(files);
   };
 
   // ── Auto-detect landmarks ──────────────────────────────────────────────────
@@ -141,16 +150,20 @@ export function RiggerSidebar() {
       });
       setFitResult(fit);
 
-      setProgress({ label: 'Transferring vertex weights…', value: 0.35 });
+      setProgress({ label: weightMethod === 'geodesic-voxel' ? 'Voxelizing & solving geodesic weights…' : 'Transferring vertex weights…', value: 0.35 });
       const raw = await transferWeightsAsync(meshGeometry, fit, new THREE.Matrix4(), {
         bilateralStrength,
-        onProgress: (p) => setProgress({ label: 'Transferring vertex weights…', value: 0.35 + p * 0.35 }),
+        visibilityGating,
+        weightMethod,
+        voxelResolution,
+        onProgress: (p) => setProgress({ label: weightMethod === 'geodesic-voxel' ? 'Solving geodesic voxel weights…' : 'Transferring vertex weights…', value: 0.35 + p * 0.35 }),
       });
       setRawWeights(raw);
 
       setProgress({ label: 'Smoothing joint seams…', value: 0.72 });
       const smooth = await diffuseWeightsAsync(raw, meshGeometry, {
         iterations: diffuseIterations,
+        blend: bilateralStrength,
         onProgress: (p) => setProgress({ label: 'Smoothing joint seams…', value: 0.72 + p * 0.28 }),
       });
       setSmoothWeights(smooth);
@@ -228,7 +241,14 @@ export function RiggerSidebar() {
                   meshFile ? 'border-emerald-500/50 bg-emerald-950/20' : 'border-zinc-700 hover:border-zinc-500 bg-zinc-900/50'
                 }`}
               >
-                <input ref={fileInputRef} type="file" accept=".glb,.gltf,.obj,.fbx" onChange={handleFileChange} className="hidden" />
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".glb,.gltf,.obj,.fbx,.mtl,.jpg,.jpeg,.png,.bin"
+                  multiple
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
                 {meshFile ? (
                   <div className="flex items-center justify-center gap-2">
                     <span className="text-lg">📦</span>
@@ -240,7 +260,7 @@ export function RiggerSidebar() {
                   <div className="flex flex-col items-center gap-1.5">
                     <span className="text-3xl text-zinc-500">📥</span>
                     <div className="font-semibold text-zinc-300 text-xs">Drop Humanoid Mesh Here</div>
-                    <div className="text-[10px] text-zinc-500">GLB, GLTF, OBJ or FBX</div>
+                    <div className="text-[10px] text-zinc-500">GLB, GLTF, FBX, or OBJ (+ .mtl + textures)</div>
                   </div>
                 )}
               </div>
@@ -487,6 +507,53 @@ export function RiggerSidebar() {
                 <TargetEngineSelector variant="compact" />
 
                 <div className="border-t border-zinc-800 pt-2 flex flex-col gap-1.5">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[10px] text-zinc-400">Weight Binding</span>
+                    <div className="grid grid-cols-2 gap-1">
+                      {([
+                        ['geodesic-voxel', 'Geodesic Voxel'],
+                        ['euclidean', 'Euclidean'],
+                      ] as const).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setOption('weightMethod', id)}
+                          className={`px-2 py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                            weightMethod === id
+                              ? 'bg-sky-500/20 border-sky-500/60 text-sky-300'
+                              : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {weightMethod === 'geodesic-voxel' && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-zinc-300">Voxel Detail</span>
+                      <div className="flex gap-1">
+                        {([64, 96] as const).map((res) => (
+                          <button
+                            key={res}
+                            type="button"
+                            onClick={() => setOption('voxelResolution', res)}
+                            className={`px-2 py-0.5 rounded text-[9.5px] font-mono border transition-colors ${
+                              voxelResolution === res
+                                ? 'bg-sky-500/20 border-sky-500/60 text-sky-300'
+                                : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {res === 64 ? '64 · Fast' : '96 · High'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <label className="min-h-[24px] flex items-center justify-between cursor-pointer" title="Prevents weights bleeding across nearby limbs and clothing gaps">
+                    <span className="text-[10px] text-zinc-300">Visibility Gating</span>
+                    <input type="checkbox" checked={visibilityGating} onChange={(e) => setOption('visibilityGating', e.target.checked)} className="accent-sky-500 h-3.5 w-3.5" />
+                  </label>
                   <label className="min-h-[24px] flex items-center justify-between cursor-pointer">
                     <span className="text-[10px] text-zinc-300">Required Bones Only (22)</span>
                     <input

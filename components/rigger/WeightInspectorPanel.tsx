@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useRiggerStore } from '@/lib/rigger/store';
 import { diffuseWeights } from '@/lib/rigger/heatDiffusion';
 
-export function WeightInspectorPanel() {
+export function WeightInspectorPanel({ onUndoPaint }: { onUndoPaint: () => void }) {
   const uiPhase            = useRiggerStore((s) => s.uiPhase);
   const stage              = useRiggerStore((s) => s.stage);
   const showWeightMap      = useRiggerStore((s) => s.showWeightMap);
@@ -17,6 +17,17 @@ export function WeightInspectorPanel() {
   const diffuseIterations  = useRiggerStore((s) => s.diffuseIterations);
   const bilateralStrength  = useRiggerStore((s) => s.bilateralStrength);
   const setOption          = useRiggerStore((s) => s.setOption);
+  const weightPaintMode    = useRiggerStore((s) => s.weightPaintMode);
+  const setWeightPaintMode = useRiggerStore((s) => s.setWeightPaintMode);
+  const paintBrushMode     = useRiggerStore((s) => s.paintBrushMode);
+  const setPaintBrushMode  = useRiggerStore((s) => s.setPaintBrushMode);
+  const paintBrushRadius   = useRiggerStore((s) => s.paintBrushRadius);
+  const setPaintBrushRadius = useRiggerStore((s) => s.setPaintBrushRadius);
+  const paintBrushStrength = useRiggerStore((s) => s.paintBrushStrength);
+  const setPaintBrushStrength = useRiggerStore((s) => s.setPaintBrushStrength);
+  const paintMirror        = useRiggerStore((s) => s.paintMirror);
+  const setPaintMirror     = useRiggerStore((s) => s.setPaintMirror);
+  const paintUndoStack     = useRiggerStore((s) => s.paintUndoStack);
 
   const [filter, setFilter] = useState('');
   const [isUpdating, setIsUpdating] = useState(false);
@@ -39,7 +50,9 @@ export function WeightInspectorPanel() {
       try {
         const diffused = diffuseWeights(rawWeights, meshGeometry, {
           iterations: diffuseIterations,
-          lambda: 0.25 + bilateralStrength * 0.25,
+          // `blend` (not `lambda`) is what actually changes the final result:
+          // 0 = raw per-triangle weights, 1 = fully diffused/smoothed seams.
+          blend: bilateralStrength,
         });
         setSmoothWeights(diffused);
         lastRunRef.current = sig;
@@ -110,7 +123,7 @@ export function WeightInspectorPanel() {
 
         <div>
           <div className="flex justify-between text-[10px] mb-0.5">
-            <span className="text-zinc-300">Bilateral Symmetry</span>
+            <span className="text-zinc-300">Smoothing Blend</span>
             <span className="font-mono text-sky-400">{(bilateralStrength * 100).toFixed(0)}%</span>
           </div>
           <input
@@ -164,6 +177,96 @@ export function WeightInspectorPanel() {
             <span className="text-[9px] text-zinc-600">#{idx}</span>
           </button>
         ))}
+      </div>
+
+      {/* Interactive Weight Painting */}
+      <div className="px-3 py-2 border-t border-zinc-800/80 flex flex-col gap-2">
+        <button
+          type="button"
+          disabled={selectedWeightBone === null}
+          title={selectedWeightBone === null ? 'Select a bone above first' : undefined}
+          onClick={() => setWeightPaintMode(!weightPaintMode)}
+          className={`w-full px-2 py-1.5 rounded-md text-[10.5px] font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+            weightPaintMode
+              ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-500/60'
+              : 'bg-zinc-900 text-zinc-300 border border-zinc-700 hover:bg-zinc-800'
+          }`}
+        >
+          🖌 Paint Weights {weightPaintMode ? '(ON)' : ''}
+        </button>
+
+        {weightPaintMode && (
+          <>
+            <div className="flex gap-1">
+              {(['add', 'subtract', 'smooth'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setPaintBrushMode(mode)}
+                  className={`flex-1 px-1.5 py-1 rounded-md text-[10px] font-medium capitalize transition-colors ${
+                    paintBrushMode === mode
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/50'
+                      : 'bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <div className="flex justify-between text-[10px] mb-0.5">
+                <span className="text-zinc-300">Radius</span>
+                <span className="font-mono text-sky-400">{paintBrushRadius.toFixed(3)}m</span>
+              </div>
+              <input
+                type="range"
+                min={0.01}
+                max={0.3}
+                step={0.005}
+                value={paintBrushRadius}
+                onChange={(e) => setPaintBrushRadius(Number(e.target.value))}
+                className="w-full accent-sky-500 h-1 bg-zinc-700 rounded-lg cursor-pointer"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-[10px] mb-0.5">
+                <span className="text-zinc-300">Strength</span>
+                <span className="font-mono text-sky-400">{(paintBrushStrength * 100).toFixed(0)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={paintBrushStrength}
+                onChange={(e) => setPaintBrushStrength(Number(e.target.value))}
+                className="w-full accent-sky-500 h-1 bg-zinc-700 rounded-lg cursor-pointer"
+              />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <label className="flex items-center gap-1.5 text-[10px] text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={paintMirror}
+                  onChange={(e) => setPaintMirror(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                Mirror L/R
+              </label>
+              <button
+                type="button"
+                disabled={paintUndoStack.length === 0}
+                onClick={onUndoPaint}
+                className="px-2 py-1 rounded-md text-[10px] font-medium bg-zinc-900 text-zinc-300 border border-zinc-700 hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                ↩ Undo Stroke
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </aside>
   );

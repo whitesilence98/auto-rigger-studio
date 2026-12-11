@@ -27,6 +27,15 @@ export interface DiffusionOptions {
   minWeight?: number;
   /** Optional per-vertex anchor strength [0–1]. */
   anchorStrength?: Float32Array;
+  /**
+   * Blend ratio between the original raw (unsmoothed) weights and the
+   * fully-diffused weights, applied once after the diffusion loop: 0 = raw
+   * weights only (blocky, per-triangle), 1 = fully diffused (smooth seams).
+   * Unlike `lambda` (which only changes the step size toward the same
+   * converged result), this changes the actual end result. When omitted,
+   * no blending is applied (pure diffused output — previous behaviour).
+   */
+  blend?: number;
   /** Progress callback — called periodically (`progress` in 0..1). */
   onProgress?: (progress: number) => void;
 }
@@ -524,6 +533,99 @@ function swapWorkspaceBuffers(ws: DiffusionWorkspace): void {
   ws.nxtWgt = tmpWgt;
 }
 
+/**
+ * Blends raw (unsmoothed, per-triangle) weights with fully-diffused weights
+ * per vertex, at ratio `blend` (0 = raw only, 1 = diffused only), then
+ * re-normalises to the top `maxInfluences` bones. This is what makes the
+ * "Bilateral Symmetry" / smoothing-strength slider actually change the final
+ * result — `lambda` alone only changes how fast the loop *converges* to the
+ * same fixed point, not where it ends up.
+ */
+function blendRawAndDiffused(
+  rawIdx: Uint16Array,
+  rawWgt: Float32Array,
+  diffIdx: Uint16Array,
+  diffWgt: Float32Array,
+  vertexCount: number,
+  blend: number,
+  maxInfluences: number,
+  minWeight: number,
+): { skinIndex: Uint16Array; skinWeight: Float32Array } {
+  const b = Math.max(0, Math.min(1, blend));
+  const skinIndex = new Uint16Array(vertexCount * 4);
+  const skinWeight = new Float32Array(vertexCount * 4);
+
+  const mergeBones = new Uint16Array(8);
+  const mergeWgts = new Float32Array(8);
+
+  for (let vi = 0; vi < vertexCount; vi++) {
+    const base = vi * 4;
+    let mergeCount = 0;
+
+    for (let s = 0; s < 4; s++) {
+      const w = rawWgt[base + s]!;
+      if (w <= 0) break;
+      mergeBones[mergeCount] = rawIdx[base + s]!;
+      mergeWgts[mergeCount] = w * (1 - b);
+      mergeCount++;
+    }
+    for (let s = 0; s < 4; s++) {
+      const w = diffWgt[base + s]!;
+      if (w <= 0) break;
+      const bone = diffIdx[base + s]!;
+      const contribution = w * b;
+      let found = -1;
+      for (let m = 0; m < mergeCount; m++) {
+        if (mergeBones[m] === bone) { found = m; break; }
+      }
+      if (found >= 0) {
+        mergeWgts[found] += contribution;
+      } else if (mergeCount < 8) {
+        mergeBones[mergeCount] = bone;
+        mergeWgts[mergeCount] = contribution;
+        mergeCount++;
+      }
+    }
+
+    // Selection sort top maxInfluences descending by weight
+    const topN = Math.min(maxInfluences, mergeCount);
+    for (let t = 0; t < topN; t++) {
+      let maxIdx = t;
+      for (let m = t + 1; m < mergeCount; m++) {
+        if (mergeWgts[m]! > mergeWgts[maxIdx]!) maxIdx = m;
+      }
+      if (maxIdx !== t) {
+        const tb = mergeBones[t]!, tw = mergeWgts[t]!;
+        mergeBones[t] = mergeBones[maxIdx]!; mergeWgts[t] = mergeWgts[maxIdx]!;
+        mergeBones[maxIdx] = tb; mergeWgts[maxIdx] = tw;
+      }
+    }
+
+    let sum = 0;
+    let count = 0;
+    for (let t = 0; t < topN; t++) {
+      if (mergeWgts[t]! < minWeight) break;
+      sum += mergeWgts[t]!;
+      count++;
+    }
+
+    const dst = vi * 4;
+    if (count === 0) {
+      skinIndex[dst] = mergeCount > 0 ? mergeBones[0]! : rawIdx[base]!;
+      skinWeight[dst] = 1.0;
+      continue;
+    }
+
+    const invSum = 1 / sum;
+    for (let s = 0; s < count; s++) {
+      skinIndex[dst + s] = mergeBones[s]!;
+      skinWeight[dst + s] = mergeWgts[s]! * invSum;
+    }
+  }
+
+  return { skinIndex, skinWeight };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 3. Main exported functions (sync + async)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -567,9 +669,12 @@ export function diffuseWeights(
   }
 
   const packed = packWorkspace(ws, activeCount, maxInfluences, minWeight);
-  const { skinIndex, skinWeight } = useWeld
-    ? scatterWeldedOutputs(packed.skinIndex, packed.skinWeight, weld.vertToWeld)
+  const finalPacked = options.blend !== undefined
+    ? blendRawAndDiffused(gathered.idx, gathered.wgt, packed.skinIndex, packed.skinWeight, activeCount, options.blend, maxInfluences, minWeight)
     : packed;
+  const { skinIndex, skinWeight } = useWeld
+    ? scatterWeldedOutputs(finalPacked.skinIndex, finalPacked.skinWeight, weld.vertToWeld)
+    : finalPacked;
   return { skinIndex, skinWeight, vertexCount, iterationsRun, finalMaxDelta };
 }
 
@@ -639,9 +744,12 @@ export async function diffuseWeightsAsync(
   }
 
   const packed = packWorkspace(ws, activeCount, maxInfluences, minWeight);
-  const { skinIndex, skinWeight } = useWeld
-    ? scatterWeldedOutputs(packed.skinIndex, packed.skinWeight, weld.vertToWeld)
+  const finalPacked = options.blend !== undefined
+    ? blendRawAndDiffused(gathered.idx, gathered.wgt, packed.skinIndex, packed.skinWeight, activeCount, options.blend, maxInfluences, minWeight)
     : packed;
+  const { skinIndex, skinWeight } = useWeld
+    ? scatterWeldedOutputs(finalPacked.skinIndex, finalPacked.skinWeight, weld.vertToWeld)
+    : finalPacked;
   return { skinIndex, skinWeight, vertexCount, iterationsRun, finalMaxDelta };
 }
 

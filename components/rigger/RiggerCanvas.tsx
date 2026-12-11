@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls, GizmoHelper, GizmoViewport, Environment, Lightformer } from '@react-three/drei';
-import { GLTFLoader, OBJLoader, FBXLoader } from 'three-stdlib';
+import { GLTFLoader, OBJLoader, FBXLoader, MTLLoader, type MaterialCreator } from 'three-stdlib';
 import { useRiggerStore, type SceneTreeNode } from '@/lib/rigger/store';
 import { SceneOutliner } from '@/components/rigger/SceneOutliner';
 import { PhotoPosePanel, type VideoMediaState } from '@/components/rigger/PhotoPosePanel';
@@ -20,6 +20,7 @@ import {
 } from '@/components/rigger/MagnifierLoupe';
 import { buildWeightHeatmapColors, buildBoneWeightHeatmapColors } from '@/lib/rigger/weightTransfer';
 import { WeightInspectorPanel } from '@/components/rigger/WeightInspectorPanel';
+import { BlendshapeMappingPanel } from '@/components/rigger/BlendshapeMappingPanel';
 import { createRiggedSkinnedMesh } from '@/lib/rigger/exportRiggedGlb';
 import {
   driveTestAnimation,
@@ -31,10 +32,13 @@ import {
   extractPoseFromImage,
   applyExtractedPose,
   applyPoseFrame,
+  loadImageFromUrl,
   type ExtractedVrmPose,
   type PoseSolveOptions,
   type VideoPoseFrame,
 } from '@/lib/rigger/imageToPose';
+import { applyFaceFrame, detectFaceForImage, resetFaceSmoothing, type VideoFaceFrame } from '@/lib/rigger/faceTracking';
+import { buildBlendshapeMapping } from '@/lib/rigger/blendshapeMap';
 import { bakeAndMergeSceneMeshes, transformMeshGeometry } from '@/lib/rigger/normalizeMesh';
 import { raycastVolumeCenter } from '@/lib/rigger/raycastVolume';
 import {
@@ -43,6 +47,14 @@ import {
   registerOriginalMeshMaterial,
   type ViewportShadingMode,
 } from '@/lib/rigger/viewportShading';
+import { buildVertexGrid } from '@/lib/rigger/meshBvh';
+import { buildAdjacency } from '@/lib/rigger/heatDiffusion';
+import {
+  applyPaintAtPoint,
+  captureWeightSnapshot,
+  restoreWeightSnapshot,
+  type PaintStroke,
+} from '@/lib/rigger/weightPaint';
 
 type CameraViewPreset = 'front' | 'side' | 'back' | 'top' | 'fit';
 
@@ -117,19 +129,24 @@ function DotMatrixFloor() {
 interface SceneContentProps {
   cameraSnapRef: React.MutableRefObject<((preset: CameraViewPreset) => void) | null>;
   meshTransformRef: React.MutableRefObject<((axis: 'x' | 'y' | 'z', deg: number) => void) | null>;
+  undoPaintRef: React.MutableRefObject<(() => void) | null>;
   onDraggingChange: (id: LandmarkId | null, shiftHeld: boolean) => void;
   onLoupeChange: (state: LoupeState) => void;
   loupeRef: React.MutableRefObject<LoupeState>;
   canvas2dRef: React.RefObject<HTMLCanvasElement | null>;
   photoPose: ExtractedVrmPose | null;
   videoPoseRef: React.MutableRefObject<VideoPoseFrame | null>;
+  videoFaceRef: React.MutableRefObject<VideoFaceFrame | null>;
+  photoFaceVersion: number;
   hasVideoMedia: boolean;
   photoPoseOptions: PoseSolveOptions;
+  onUnmatchedBlendshapesChange: (keys: string[]) => void;
 }
 
-function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLoupeChange, loupeRef, canvas2dRef, photoPose, videoPoseRef, hasVideoMedia, photoPoseOptions }: SceneContentProps) {
+function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggingChange, onLoupeChange, loupeRef, canvas2dRef, photoPose, videoPoseRef, videoFaceRef, photoFaceVersion, hasVideoMedia, photoPoseOptions, onUnmatchedBlendshapesChange }: SceneContentProps) {
   const meshUrl         = useRiggerStore((s) => s.meshUrl);
   const meshFile        = useRiggerStore((s) => s.meshFile);
+  const meshSideFileUrls = useRiggerStore((s) => s.meshSideFileUrls);
   const meshBbox        = useRiggerStore((s) => s.meshBbox);
   const stage           = useRiggerStore((s) => s.stage);
   const uiPhase         = useRiggerStore((s) => s.uiPhase);
@@ -143,6 +160,15 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
   const smoothWeights   = useRiggerStore((s) => s.smoothWeights);
   const rawWeights      = useRiggerStore((s) => s.rawWeights);
   const testAnimation   = useRiggerStore((s) => s.testAnimation);
+  const weightPaintMode   = useRiggerStore((s) => s.weightPaintMode);
+  const paintBrushMode    = useRiggerStore((s) => s.paintBrushMode);
+  const paintBrushRadius  = useRiggerStore((s) => s.paintBrushRadius);
+  const paintBrushStrength = useRiggerStore((s) => s.paintBrushStrength);
+  const paintMirror       = useRiggerStore((s) => s.paintMirror);
+  const weightsVersion    = useRiggerStore((s) => s.weightsVersion);
+  const touchWeights      = useRiggerStore((s) => s.touchWeights);
+  const pushPaintUndo     = useRiggerStore((s) => s.pushPaintUndo);
+  const undoPaintStroke   = useRiggerStore((s) => s.undoPaintStroke);
   const isDraggingLandmark = useRiggerStore((s) => s.isDraggingLandmark);
   const activeLandmark  = useRiggerStore((s) => s.activeLandmark);
   const setLandmark     = useRiggerStore((s) => s.setLandmark);
@@ -245,7 +271,49 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
     const sm = createRiggedSkinnedMesh(geo, mat, fitResult, weights);
     registerOriginalMeshMaterial(sm, mat);
     return sm;
-  }, [fitResult, weights]);
+    // Rebuild/rebind only when `fitResult` changes, or when `weights` first
+    // becomes available for it (null -> non-null, right after rigging).
+    // Later weight-slider updates (still non-null) do NOT retrigger this —
+    // the effect below patches skinIndex/skinWeight in place instead.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitResult, Boolean(weights)]);
+
+  // Live weight-slider updates (Diffusion Passes / Smoothing Blend): patch the
+  // existing SkinnedMesh's skinIndex/skinWeight attributes in place instead of
+  // rebuilding + rebinding the skeleton, so the live pose/animation and
+  // skeleton overlay no longer snap/jump every time a slider moves.
+  useEffect(() => {
+    if (!skinnedMesh || !weights) return;
+    const skinIndexAttr  = skinnedMesh.geometry.getAttribute('skinIndex')  as THREE.BufferAttribute | undefined;
+    const skinWeightAttr = skinnedMesh.geometry.getAttribute('skinWeight') as THREE.BufferAttribute | undefined;
+    if (!skinIndexAttr || !skinWeightAttr) return;
+    if (skinIndexAttr.count !== weights.vertexCount) return;
+    (skinIndexAttr.array as Uint16Array).set(weights.skinIndex);
+    (skinWeightAttr.array as Float32Array).set(weights.skinWeight);
+    skinIndexAttr.needsUpdate = true;
+    skinWeightAttr.needsUpdate = true;
+  }, [skinnedMesh, weights]);
+
+  // ── Facial blendshape mapping (dynamic/arbitrary uploaded model morph target names) ──
+  const blendshapeOverrides = useRiggerStore((s) => s.blendshapeOverrides);
+  const blendshapeAutoInfo = useMemo(() => {
+    const dict = skinnedMesh?.morphTargetDictionary;
+    if (!dict) return { mapping: new Map<string, string>(), unmatchedModelKeys: [] as string[] };
+    return buildBlendshapeMapping(dict);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skinnedMesh]);
+  const blendshapeMapping = useMemo(() => {
+    const merged = new Map(blendshapeAutoInfo.mapping);
+    for (const [arkitName, modelKey] of Object.entries(blendshapeOverrides)) {
+      merged.set(arkitName, modelKey);
+    }
+    return merged;
+  }, [blendshapeAutoInfo, blendshapeOverrides]);
+  const overriddenModelKeys = useMemo(() => new Set(Object.values(blendshapeOverrides)), [blendshapeOverrides]);
+  const unmatchedBlendshapeKeys = useMemo(
+    () => blendshapeAutoInfo.unmatchedModelKeys.filter((k) => !overriddenModelKeys.has(k)),
+    [blendshapeAutoInfo, overriddenModelKeys],
+  );
 
   useEffect(() => {
     void preloadGlbAnimations();
@@ -266,9 +334,12 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
       fitResult.built.root.updateMatrixWorld(true);
     } else if (testAnimation === 'photo' && photoPose) {
       applyExtractedPose(boneMapRef.current, restQuatsRef.current, photoPose, photoPoseOptions);
+      if (videoFaceRef.current) {
+        applyFaceFrame(boneMapRef.current, restQuatsRef.current, skinnedMesh, videoFaceRef.current, photoPoseOptions, 1, blendshapeMapping);
+      }
       fitResult.built.root.updateMatrixWorld(true);
     }
-  }, [testAnimation, fitResult, photoPose, photoPoseOptions]);
+  }, [testAnimation, fitResult, photoPose, photoPoseOptions, photoFaceVersion, blendshapeMapping]);
 
   // Animation loop
   useFrame(({ clock }) => {
@@ -284,6 +355,17 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
           photoPoseOptions,
           alpha,
         );
+        if (videoFaceRef.current) {
+          applyFaceFrame(
+            boneMapRef.current,
+            restQuatsRef.current,
+            skinnedMesh,
+            videoFaceRef.current,
+            photoPoseOptions,
+            alpha,
+            blendshapeMapping,
+          );
+        }
         fitResult.built.root.updateMatrixWorld(true);
       }
       return;
@@ -312,12 +394,38 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
     let isCancelled = false;
 
     if (isObj) {
-      new OBJLoader().load(
-        meshUrl,
-        (obj) => { if (!isCancelled) processLoadedScene(obj); },
-        undefined,
-        (err) => { if (!isCancelled) setError(`OBJ load failed: ${err instanceof Error ? err.message : String(err)}`); },
-      );
+      // OBJ textures live in a separate .mtl file (+ referenced image files).
+      // Resolve any such reference against the uploaded side files via a
+      // LoadingManager URL modifier, so textures actually apply instead of
+      // falling back to a flat gray material.
+      const manager = new THREE.LoadingManager();
+      manager.setURLModifier((url) => {
+        const base = url.split('/').pop()?.split('\\').pop()?.toLowerCase() ?? '';
+        return meshSideFileUrls.get(base) ?? url;
+      });
+
+      const mtlEntry = [...meshSideFileUrls.entries()].find(([name]) => name.endsWith('.mtl'));
+      const loadObjWithMaterials = (materialCreator?: MaterialCreator) => {
+        const objLoader = new OBJLoader(manager);
+        if (materialCreator) objLoader.setMaterials(materialCreator);
+        objLoader.load(
+          meshUrl,
+          (obj) => { if (!isCancelled) processLoadedScene(obj); },
+          undefined,
+          (err) => { if (!isCancelled) setError(`OBJ load failed: ${err instanceof Error ? err.message : String(err)}`); },
+        );
+      };
+
+      if (mtlEntry) {
+        new MTLLoader(manager).load(
+          mtlEntry[1],
+          (materialCreator) => { if (!isCancelled) loadObjWithMaterials(materialCreator); },
+          undefined,
+          () => { if (!isCancelled) loadObjWithMaterials(); },
+        );
+      } else {
+        loadObjWithMaterials();
+      }
     } else if (isFbx) {
       new FBXLoader().load(
         meshUrl,
@@ -415,7 +523,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
       isCancelled = true;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meshUrl, meshFile, setError, setMeshBbox, setMeshGeometry, setSceneTree]);
+  }, [meshUrl, meshFile, meshSideFileUrls, setError, setMeshBbox, setMeshGeometry, setSceneTree]);
 
   // ── Re-bake merged mesh whenever Scene Outliner visibility toggles ─────────
   const flatMeshVisibility = useMemo(() => {
@@ -483,7 +591,9 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
       return buildBoneWeightHeatmapColors(weights, selectedWeightBone);
     }
     return buildWeightHeatmapColors(weights, fitResult.built.bones.length);
-  }, [showWeightMap, weights, fitResult, selectedWeightBone]);
+    // `weightsVersion` bumps on in-place paint mutations (no object identity change).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showWeightMap, weights, fitResult, selectedWeightBone, weightsVersion]);
 
   useEffect(() => {
     const targets = [primaryMeshRef.current, skinnedMesh].filter(
@@ -507,6 +617,111 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
       skinnedMesh?.geometry.dispose();
     };
   }, [skinnedMesh]);
+
+  // ── Weight Painting ── brush strokes mutate weights.skinIndex/skinWeight in
+  // place (no new object identity), so heatmap/buffer sync is driven by the
+  // `weightsVersion` counter bumped on every sample instead of by `weights`.
+  const vertexGrid = useMemo(() => {
+    if (!skinnedMesh) return null;
+    return buildVertexGrid(skinnedMesh.geometry, new THREE.Matrix4());
+  }, [skinnedMesh]);
+
+  const paintAdjacency = useMemo(() => {
+    if (!skinnedMesh || paintBrushMode !== 'smooth') return undefined;
+    return buildAdjacency(skinnedMesh.geometry);
+    // ponytail: no weld-map awareness here (unlike heatDiffusion's diffuseWeights),
+    // so smooth brush may not blend across welded/seam duplicate vertices.
+    // Add buildPositionWeldMap() + weld-mapped adjacency if seams show up.
+  }, [skinnedMesh, paintBrushMode]);
+
+  // Mirror bone index (left<->right name swap) + bilateral mid-plane X,
+  // recomputed only when the bone selection or fit result changes.
+  const mirrorBoneIndex = useMemo(() => {
+    if (selectedWeightBone === null || !fitResult) return undefined;
+    const bones = fitResult.built.bones;
+    const name = bones[selectedWeightBone]?.name ?? '';
+    const mirrored = name.startsWith('left') ? name.replace(/^left/, 'right')
+      : name.startsWith('right') ? name.replace(/^right/, 'left')
+      : null;
+    if (!mirrored) return undefined;
+    const idx = bones.findIndex((b) => b.name === mirrored);
+    return idx >= 0 ? idx : undefined;
+  }, [selectedWeightBone, fitResult]);
+
+  const mirrorMidX = useMemo(() => {
+    if (!fitResult) return 0;
+    return fitResult.worldPositions.get('hips')?.x ?? 0;
+  }, [fitResult]);
+
+  const [isDraggingPaint, setIsDraggingPaint] = useState(false);
+  const paintStrokeSnapshotRef = useRef<ReturnType<typeof captureWeightSnapshot> | null>(null);
+
+  const patchSkinBuffers = useCallback(() => {
+    if (!skinnedMesh || !weights) return;
+    const skinIndexAttr  = skinnedMesh.geometry.getAttribute('skinIndex')  as THREE.BufferAttribute | undefined;
+    const skinWeightAttr = skinnedMesh.geometry.getAttribute('skinWeight') as THREE.BufferAttribute | undefined;
+    if (!skinIndexAttr || !skinWeightAttr) return;
+    (skinIndexAttr.array as Uint16Array).set(weights.skinIndex);
+    (skinWeightAttr.array as Float32Array).set(weights.skinWeight);
+    skinIndexAttr.needsUpdate = true;
+    skinWeightAttr.needsUpdate = true;
+  }, [skinnedMesh, weights]);
+
+  // ── Facial blendshape mapping (reports unmatched keys up via SceneContentProps) ──
+  useEffect(() => {
+    onUnmatchedBlendshapesChange(unmatchedBlendshapeKeys);
+  }, [unmatchedBlendshapeKeys, onUnmatchedBlendshapesChange]);
+
+  const paintActive = weightPaintMode && selectedWeightBone !== null && uiPhase === 'preview';
+
+  const paintAtPoint = useCallback((point: THREE.Vector3) => {
+    if (!weights || !vertexGrid || selectedWeightBone === null) return;
+    const stroke: PaintStroke = {
+      boneIndex: selectedWeightBone,
+      mirrorBoneIndex,
+      mode: paintBrushMode,
+      radius: paintBrushRadius,
+      strength: paintBrushStrength,
+      mirror: paintMirror,
+      mirrorMidX,
+    };
+    applyPaintAtPoint(weights, vertexGrid, point, stroke, paintAdjacency);
+    patchSkinBuffers();
+    touchWeights();
+  }, [weights, vertexGrid, selectedWeightBone, mirrorBoneIndex, paintBrushMode, paintBrushRadius, paintBrushStrength, paintMirror, mirrorMidX, paintAdjacency, patchSkinBuffers, touchWeights]);
+
+  const handlePaintPointerDown = (e: { stopPropagation: () => void; point: THREE.Vector3 }) => {
+    if (!paintActive || !weights) return;
+    e.stopPropagation();
+    paintStrokeSnapshotRef.current = captureWeightSnapshot(weights);
+    setIsDraggingPaint(true);
+    paintAtPoint(e.point);
+  };
+
+  const handlePaintPointerMove = (e: { point: THREE.Vector3 }) => {
+    if (!isDraggingPaint) return;
+    paintAtPoint(e.point);
+  };
+
+  const handlePaintPointerUp = () => {
+    if (!isDraggingPaint) return;
+    setIsDraggingPaint(false);
+    const snapshot = paintStrokeSnapshotRef.current;
+    paintStrokeSnapshotRef.current = null;
+    if (snapshot) pushPaintUndo(snapshot);
+  };
+
+  useEffect(() => {
+    undoPaintRef.current = () => {
+      if (!weights) return;
+      const snapshot = undoPaintStroke();
+      if (!snapshot) return;
+      restoreWeightSnapshot(weights, snapshot);
+      patchSkinBuffers();
+      touchWeights();
+    };
+    return () => { undoPaintRef.current = null; };
+  }, [undoPaintRef, weights, undoPaintStroke, patchSkinBuffers, touchWeights]);
 
   // ── Click-to-place active landmark ────────────────────────────────────────
   /* Orbiting and placing used to be mutually exclusive: selecting a marker
@@ -695,10 +910,11 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
         <primitive
           object={loadedObject}
           visible={!(stage === 'done' && skinnedMesh && testAnimation !== 'tpose')}
-          onPointerDown={handleMeshPointerDown}
-          onPointerUp={handleMeshPointerUp}
+          onPointerDown={paintActive ? handlePaintPointerDown : handleMeshPointerDown}
+          onPointerUp={paintActive ? handlePaintPointerUp : handleMeshPointerUp}
           onPointerMissed={handleMissed}
           onPointerMove={(e: { point: THREE.Vector3; clientX?: number; clientY?: number }) => {
+            if (paintActive) { handlePaintPointerMove(e); return; }
             if (uiPhase !== 'rig' || !activeLandmark) return;
             setGhost(e.point.clone());
             if (meshLoupeActiveRef.current) {
@@ -717,10 +933,15 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
         />
       )}
 
-      {/* Live-animated SkinnedMesh — shown only when rig is done and animating */}
-      {stage === 'done' && skinnedMesh && testAnimation !== 'tpose' && (
+      {/* Live-animated SkinnedMesh — shown when rig is done and either animating or painting weights */}
+      {stage === 'done' && skinnedMesh && (testAnimation !== 'tpose' || paintActive) && (
         <>
-          <primitive object={skinnedMesh} />
+          <primitive
+            object={skinnedMesh}
+            onPointerDown={paintActive ? handlePaintPointerDown : undefined}
+            onPointerUp={paintActive ? handlePaintPointerUp : undefined}
+            onPointerMove={paintActive ? handlePaintPointerMove : undefined}
+          />
           {fitResult && <primitive object={fitResult.built.root} />}
         </>
       )}
@@ -759,7 +980,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, onDraggingChange, onLou
         makeDefault
         minDistance={0.2}
         maxDistance={20}
-        enabled={!isDraggingLandmark && !(uiPhase === 'rig' && lockCamera)}
+        enabled={!isDraggingLandmark && !isDraggingPaint && !(uiPhase === 'rig' && lockCamera)}
         onStart={() => setActiveCameraView('free')}
       />
       <GizmoHelper alignment="bottom-right" margin={[80, 80]}>
@@ -807,9 +1028,13 @@ export function RiggerCanvas() {
   const canvas2dRef      = useRef<HTMLCanvasElement | null>(null);
   const cameraSnapRef    = useRef<((preset: CameraViewPreset) => void) | null>(null);
   const meshTransformRef = useRef<((axis: 'x' | 'y' | 'z', deg: number) => void) | null>(null);
+  const undoPaintRef     = useRef<(() => void) | null>(null);
   const [photoPose, setPhotoPose] = useState<ExtractedVrmPose | null>(null);
   const [videoMedia, setVideoMedia] = useState<VideoMediaState | null>(null);
   const videoPoseRef = useRef<VideoPoseFrame | null>(null);
+  const videoFaceRef = useRef<VideoFaceFrame | null>(null);
+  const [photoFaceVersion, setPhotoFaceVersion] = useState(0);
+  const [unmatchedBlendshapeKeys, setUnmatchedBlendshapeKeys] = useState<string[]>([]);
   const [photoPoseOptions, setPhotoPoseOptions] = useState<PoseSolveOptions>({ mirrorX: false, useDepth: true, smooth: true, backView: false });
   const [photoPoseLoading, setPhotoPoseLoading] = useState(false);
   const [photoPoseError, setPhotoPoseError] = useState<string | null>(null);
@@ -845,6 +1070,7 @@ export function RiggerCanvas() {
         return null;
       });
       videoPoseRef.current = null;
+      videoFaceRef.current = null;
       setVideoMedia((prev) => {
         if (prev?.url) URL.revokeObjectURL(prev.url);
         return { url, name: file.name };
@@ -866,6 +1092,17 @@ export function RiggerCanvas() {
         return extracted;
       });
       setTestAnimation('photo');
+
+      // Face tracking is best-effort for static images (no face ≠ pose failure)
+      resetFaceSmoothing();
+      videoFaceRef.current = null;
+      try {
+        const img = await loadImageFromUrl(extracted.previewUrl);
+        videoFaceRef.current = await detectFaceForImage(img);
+      } catch {
+        videoFaceRef.current = null;
+      }
+      setPhotoFaceVersion((v) => v + 1);
     } catch (err) {
       setPhotoPoseError(err instanceof Error ? err.message : 'Pose detection failed');
     } finally {
@@ -883,6 +1120,7 @@ export function RiggerCanvas() {
       return null;
     });
     videoPoseRef.current = null;
+    videoFaceRef.current = null;
     setPhotoPoseError(null);
     if (useRiggerStore.getState().testAnimation === 'photo') {
       setTestAnimation('tpose');
@@ -913,14 +1151,18 @@ export function RiggerCanvas() {
         <SceneContent
           cameraSnapRef={cameraSnapRef}
           meshTransformRef={meshTransformRef}
+          undoPaintRef={undoPaintRef}
           onDraggingChange={handleDraggingChange}
           onLoupeChange={handleLoupeChange}
           loupeRef={loupeRef}
           canvas2dRef={canvas2dRef}
           photoPose={photoPose}
           videoPoseRef={videoPoseRef}
+          videoFaceRef={videoFaceRef}
+          photoFaceVersion={photoFaceVersion}
           hasVideoMedia={Boolean(videoMedia)}
           photoPoseOptions={photoPoseOptions}
+          onUnmatchedBlendshapesChange={setUnmatchedBlendshapeKeys}
         />
       </Canvas>
 
@@ -937,6 +1179,8 @@ export function RiggerCanvas() {
           photoPose={photoPose}
           videoMedia={videoMedia}
           videoPoseRef={videoPoseRef}
+          videoFaceRef={videoFaceRef}
+          photoFaceVersion={photoFaceVersion}
           loading={photoPoseLoading}
           error={photoPoseError}
           options={photoPoseOptions}
@@ -947,7 +1191,8 @@ export function RiggerCanvas() {
       </div>
 
       {/* Per-bone Weight Inspector + live diffusion sliders (Preview mode when Weights active) */}
-      <WeightInspectorPanel />
+      <WeightInspectorPanel onUndoPaint={() => undoPaintRef.current?.()} />
+      <BlendshapeMappingPanel unmatchedModelKeys={unmatchedBlendshapeKeys} />
 
       {/* Camera quick-snap bar + Phase 1 mesh rotation / cam lock controls */}
       {stage !== 'idle' && (

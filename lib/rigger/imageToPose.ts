@@ -72,19 +72,34 @@ const MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+let visionFilesetPromise: Promise<any> | null = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 let imageLandmarkerPromise: Promise<any> | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let videoLandmarkerPromise: Promise<any> | null = null;
 let lastVideoTimestampMs = -1;
 
+/** Shared MediaPipe Tasks Vision WASM resolver reused by Pose & Face landmarkers. */
+export async function getVisionFileset() {
+  if (visionFilesetPromise) return visionFilesetPromise;
+  visionFilesetPromise = (async () => {
+    const { FilesetResolver } = await import('@mediapipe/tasks-vision');
+    return FilesetResolver.forVisionTasks(WASM_CDN);
+  })().catch((err) => {
+    visionFilesetPromise = null;
+    throw err;
+  });
+  return visionFilesetPromise;
+}
+
 async function getImagePoseLandmarker() {
   if (imageLandmarkerPromise) return imageLandmarkerPromise;
 
   imageLandmarkerPromise = (async () => {
-    const { FilesetResolver, PoseLandmarker } = await import(
-      '@mediapipe/tasks-vision'
-    );
-    const vision = await FilesetResolver.forVisionTasks(WASM_CDN);
+    const [{ PoseLandmarker }, vision] = await Promise.all([
+      import('@mediapipe/tasks-vision'),
+      getVisionFileset(),
+    ]);
     return PoseLandmarker.createFromOptions(vision, {
       baseOptions: {
         modelAssetPath: MODEL_URL,
@@ -107,10 +122,10 @@ export async function getVideoPoseLandmarker() {
   if (videoLandmarkerPromise) return videoLandmarkerPromise;
 
   videoLandmarkerPromise = (async () => {
-    const { FilesetResolver, PoseLandmarker } = await import(
-      '@mediapipe/tasks-vision'
-    );
-    const vision = await FilesetResolver.forVisionTasks(WASM_CDN);
+    const [{ PoseLandmarker }, vision] = await Promise.all([
+      import('@mediapipe/tasks-vision'),
+      getVisionFileset(),
+    ]);
     return PoseLandmarker.createFromOptions(vision, {
       baseOptions: {
         modelAssetPath: MODEL_URL,
@@ -163,7 +178,7 @@ export async function detectPoseForVideoFrame(
   };
 }
 
-function loadImageFromUrl(url: string): Promise<HTMLImageElement> {
+export function loadImageFromUrl(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';

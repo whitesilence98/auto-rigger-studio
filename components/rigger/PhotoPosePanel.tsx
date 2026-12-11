@@ -11,6 +11,13 @@ import {
   type PoseSolveOptions,
   type VideoPoseFrame,
 } from '@/lib/rigger/imageToPose';
+import {
+  FACE_CONTOUR_LOOPS,
+  detectFaceForVideoFrame,
+  getVideoFaceLandmarker,
+  resetFaceSmoothing,
+  type VideoFaceFrame,
+} from '@/lib/rigger/faceTracking';
 
 export interface VideoMediaState {
   url: string;
@@ -21,6 +28,9 @@ interface PhotoPosePanelProps {
   photoPose: ExtractedVrmPose | null;
   videoMedia: VideoMediaState | null;
   videoPoseRef: React.MutableRefObject<VideoPoseFrame | null>;
+  videoFaceRef: React.MutableRefObject<VideoFaceFrame | null>;
+  /** Bumped by the parent after static-image face detection resolves (re-render trigger). */
+  photoFaceVersion: number;
   loading: boolean;
   error: string | null;
   options: PoseSolveOptions;
@@ -125,6 +135,8 @@ export function PhotoPosePanel({
   photoPose,
   videoMedia,
   videoPoseRef,
+  videoFaceRef,
+  photoFaceVersion,
   loading,
   error,
   options,
@@ -138,20 +150,33 @@ export function PhotoPosePanel({
   const setTestAnimation = useRiggerStore((s) => s.setTestAnimation);
 
   const [collapsed, setCollapsed] = useState(false);
-  const [showOverlay, setShowOverlay] = useState(true);
+  const [overlayMode, setOverlayMode] = useState<'none' | 'body' | 'face' | 'both'>('both');
+  const [enableFaceTracking, setEnableFaceTracking] = useState(true);
   const [videoPlaying, setVideoPlaying] = useState(true);
   const [videoReady, setVideoReady] = useState(false);
   const [videoAspect, setVideoAspect] = useState(1);
   const [videoOverlayLms, setVideoOverlayLms] = useState<Landmark2D[] | null>(null);
+  const [videoFaceLms, setVideoFaceLms] = useState<Landmark2D[] | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const smoothRef = useRef(options.smooth ?? true);
+  smoothRef.current = options.smooth ?? true;
 
-  // Preload VIDEO landmarker and run per-frame pose detection loop when videoMedia is loaded
+  // Preload VIDEO landmarkers and run per-frame pose + face detection loop when videoMedia is loaded
   useEffect(() => {
     if (!videoMedia) {
       setVideoOverlayLms(null);
+      setVideoFaceLms(null);
       setVideoReady(false);
+      videoFaceRef.current = null;
+      resetFaceSmoothing();
       return;
+    }
+
+    if (!enableFaceTracking) {
+      videoFaceRef.current = null;
+      setVideoFaceLms(null);
+      resetFaceSmoothing();
     }
 
     let cancelled = false;
@@ -159,7 +184,10 @@ export function PhotoPosePanel({
     let lastVideoTime = -1;
     let busy = false;
 
-    void getVideoPoseLandmarker().then(() => {
+    const preload = enableFaceTracking
+      ? Promise.all([getVideoPoseLandmarker(), getVideoFaceLandmarker()])
+      : getVideoPoseLandmarker();
+    void preload.then(() => {
       if (!cancelled) setVideoReady(true);
     });
 
@@ -173,11 +201,24 @@ export function PhotoPosePanel({
 
       lastVideoTime = video.currentTime;
       busy = true;
-      void detectPoseForVideoFrame(video, performance.now())
-        .then((frame) => {
-          if (cancelled || !frame) return;
-          videoPoseRef.current = frame;
-          setVideoOverlayLms(frame.landmarks2d);
+      const now = performance.now();
+      const emaAlpha = smoothRef.current ? 0.35 : 1;
+      const poseP = detectPoseForVideoFrame(video, now);
+      const faceP = enableFaceTracking
+        ? detectFaceForVideoFrame(video, now, emaAlpha)
+        : Promise.resolve(null);
+
+      void Promise.all([poseP, faceP])
+        .then(([poseFrame, faceFrame]) => {
+          if (cancelled) return;
+          if (poseFrame) {
+            videoPoseRef.current = poseFrame;
+            setVideoOverlayLms(poseFrame.landmarks2d);
+          }
+          if (enableFaceTracking) {
+            videoFaceRef.current = faceFrame;
+            setVideoFaceLms(faceFrame ? faceFrame.landmarks2d : null);
+          }
         })
         .finally(() => {
           busy = false;
@@ -189,7 +230,7 @@ export function PhotoPosePanel({
       cancelled = true;
       cancelAnimationFrame(rafId);
     };
-  }, [videoMedia, videoPoseRef]);
+  }, [videoMedia, videoPoseRef, videoFaceRef, enableFaceTracking]);
 
   if (uiPhase !== 'preview' || stage !== 'done') return null;
 
@@ -236,6 +277,14 @@ export function PhotoPosePanel({
 
   const activeLms = videoMedia ? videoOverlayLms : photoPose?.landmarks2d ?? null;
   const overlay = activeLms ? buildOpenPoseSegments(activeLms) : null;
+  // `photoFaceVersion` has no reads of its own — it exists purely so this render
+  // re-evaluates `videoFaceRef.current` after async image face detection resolves.
+  void photoFaceVersion;
+  const activeFaceLms = videoMedia ? videoFaceLms : videoFaceRef.current?.landmarks2d ?? null;
+  const bodyTracked = Boolean(activeLms);
+  const faceTracked = Boolean(activeFaceLms);
+  const showBodyOverlay = overlayMode === 'body' || overlayMode === 'both';
+  const showFaceOverlay = (overlayMode === 'face' || overlayMode === 'both') && enableFaceTracking;
   const previewAspect = videoMedia
     ? Math.max(0.55, Math.min(1.6, videoAspect))
     : photoPose
@@ -307,14 +356,14 @@ export function PhotoPosePanel({
               />
             ) : null}
 
-            {showOverlay && overlay && (
+            {(showBodyOverlay || showFaceOverlay) && (overlay || activeFaceLms) && (
               <svg
                 viewBox="0 0 1 1"
                 preserveAspectRatio="none"
                 className="absolute inset-0 w-full h-full pointer-events-none"
                 style={{ transform: options.mirrorX ? 'scaleX(-1)' : undefined }}
               >
-                {overlay.segments.map((seg, i) => (
+                {showBodyOverlay && overlay && overlay.segments.map((seg, i) => (
                   <line
                     key={i}
                     x1={seg.a.x}
@@ -327,7 +376,7 @@ export function PhotoPosePanel({
                     strokeOpacity={0.9}
                   />
                 ))}
-                {overlay.joints.map((j, i) => (
+                {showBodyOverlay && overlay && overlay.joints.map((j, i) => (
                   <circle
                     key={i}
                     cx={j.pt.x}
@@ -338,6 +387,34 @@ export function PhotoPosePanel({
                     strokeWidth={0.004}
                   />
                 ))}
+                {showFaceOverlay && activeFaceLms && FACE_CONTOUR_LOOPS.map((loop) => {
+                  const pts = loop.indices
+                    .map((idx) => activeFaceLms[idx])
+                    .filter((p): p is Landmark2D => Boolean(p))
+                    .map((p) => `${p.x},${p.y}`)
+                    .join(' ');
+                  if (!pts) return null;
+                  return loop.closed ? (
+                    <polygon
+                      key={loop.id}
+                      points={pts}
+                      fill="none"
+                      stroke={loop.color}
+                      strokeWidth={0.0045}
+                      strokeOpacity={0.9}
+                    />
+                  ) : (
+                    <polyline
+                      key={loop.id}
+                      points={pts}
+                      fill="none"
+                      stroke={loop.color}
+                      strokeWidth={0.0045}
+                      strokeLinecap="round"
+                      strokeOpacity={0.9}
+                    />
+                  );
+                })}
               </svg>
             )}
 
@@ -347,7 +424,22 @@ export function PhotoPosePanel({
               </div>
             )}
           </div>
-        ) : (
+        ) : null}
+
+        {hasMedia && (
+          <div className="flex items-center gap-2 text-[9px] font-mono px-0.5">
+            <span className={bodyTracked ? 'text-emerald-400' : 'text-zinc-600'}>
+              ● Body {bodyTracked ? 'tracked' : 'lost'}
+            </span>
+            {enableFaceTracking && (
+              <span className={faceTracked ? 'text-cyan-400' : 'text-zinc-600'}>
+                ● Face {faceTracked ? 'tracked' : 'lost'}
+              </span>
+            )}
+          </div>
+        )}
+
+        {!hasMedia && (
           <button
             type="button"
             disabled={loading}
@@ -373,61 +465,93 @@ export function PhotoPosePanel({
         {/* Controls when photo or video is loaded */}
         {hasMedia && (
           <>
-            <div className="grid grid-cols-2 gap-1">
-              <button
-                type="button"
-                onClick={() => setShowOverlay((v) => !v)}
-                className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
-                  showOverlay
-                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                    : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                Overlay
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOptionsChange({ ...options, mirrorX: !options.mirrorX })
-                }
-                className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
-                  options.mirrorX
-                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                    : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                Mirror
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOptionsChange({ ...options, useDepth: !options.useDepth })
-                }
-                className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
-                  options.useDepth
-                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                    : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                3D Depth
-              </button>
-              <button
-                type="button"
-                title="Toggle on when the photo/video shows the subject's back"
-                onClick={() =>
-                  onOptionsChange({ ...options, backView: !options.backView })
-                }
-                className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
-                  options.backView
-                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                    : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                Back View
-              </button>
+            <div className="flex flex-col gap-1">
+              <span className="text-[9px] uppercase tracking-wider text-zinc-500 px-0.5">Overlay</span>
+              <div className="grid grid-cols-4 gap-1">
+                {([
+                  ['none', '—'],
+                  ['body', '🦴'],
+                  ['face', '🙂'],
+                  ['both', '🦴🙂'],
+                ] as const).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    title={`Overlay: ${mode}`}
+                    onClick={() => setOverlayMode(mode)}
+                    className={`py-1 px-1 rounded-md border text-[10px] font-medium transition-colors ${
+                      overlayMode === mode
+                        ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                        : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <span className="text-[9px] uppercase tracking-wider text-zinc-500 px-0.5">Pose Solve</span>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOptionsChange({ ...options, mirrorX: !options.mirrorX })
+                  }
+                  className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
+                    options.mirrorX
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Mirror
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOptionsChange({ ...options, useDepth: !options.useDepth })
+                  }
+                  className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
+                    options.useDepth
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  3D Depth
+                </button>
+                <button
+                  type="button"
+                  title="Toggle on when the photo/video shows the subject's back"
+                  onClick={() =>
+                    onOptionsChange({ ...options, backView: !options.backView })
+                  }
+                  className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
+                    options.backView
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Back View
+                </button>
+                <button
+                  type="button"
+                  title="Toggle MediaPipe FaceLandmarker head rotation & blendshapes (also drives Face overlay)"
+                  onClick={() => setEnableFaceTracking((v) => !v)}
+                  className={`py-1 px-1.5 rounded-md border text-[10px] font-medium transition-colors ${
+                    enableFaceTracking
+                      ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-300'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Face Track
+                </button>
+              </div>
             </div>
 
             {videoMedia && (
+              <div className="flex flex-col gap-1">
+                <span className="text-[9px] uppercase tracking-wider text-zinc-500 px-0.5">Playback</span>
               <div className="grid grid-cols-2 gap-1">
                 <button
                   type="button"
@@ -452,6 +576,7 @@ export function PhotoPosePanel({
                 >
                   Smooth
                 </button>
+              </div>
               </div>
             )}
 

@@ -26,6 +26,8 @@ import type { DiffusionResult } from '@/lib/rigger/heatDiffusion';
 import type { TestAnimationMode } from '@/lib/rigger/testAnimations';
 import type { ViewportShadingMode } from '@/lib/rigger/viewportShading';
 import type { ExportTarget } from '@/lib/rigger/engineProfiles';
+import type { BrushMode as PaintBrushMode, WeightSnapshot } from '@/lib/rigger/weightPaint';
+export type { PaintBrushMode };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Domain types
@@ -173,6 +175,8 @@ export interface RiggerState {
   // ── Mesh ────────────────────────────────────────────────────────────────
   meshFile: File | null;
   meshUrl: string | null;
+  /** Blob URLs for side files uploaded alongside an .obj (e.g. .mtl + texture images), keyed by lowercased filename. */
+  meshSideFileUrls: Map<string, string>;
   meshGeometry: THREE.BufferGeometry | null;
   meshMaterial: THREE.Material | THREE.Material[] | null;
   meshBbox: THREE.Box3 | null;
@@ -211,6 +215,19 @@ export interface RiggerState {
   viewportShading: ViewportShadingMode;
   shadingUserOverridden: boolean;
 
+  // ── Weight Painting ────────────────────────────────────────────────
+  weightPaintMode: boolean;
+  paintBrushMode: PaintBrushMode;
+  paintBrushRadius: number;
+  paintBrushStrength: number;
+  paintMirror: boolean;
+  /** Bumped whenever paint strokes mutate weight typed arrays in place. */
+  weightsVersion: number;
+  paintUndoStack: WeightSnapshot[];
+
+  // ── Facial Blendshape Mapping (manual overrides for dynamic uploaded models) ──
+  blendshapeOverrides: Record<string, string>;
+
   // ── Options ─────────────────────────────────────────────────────────────
   characterName: string;
   exportTarget: ExportTarget;
@@ -219,9 +236,12 @@ export interface RiggerState {
   bilateralStrength: number;
   requiredBonesOnly: boolean;
   includeSecondaryBones: boolean;
+  visibilityGating: boolean;
+  weightMethod: 'geodesic-voxel' | 'euclidean';
+  voxelResolution: 64 | 96;
 
   // ── Actions ─────────────────────────────────────────────────────────────
-  setMeshFile: (file: File) => void;
+  setMeshFile: (file: File, sideFiles?: File[]) => void;
   setMeshGeometry: (geometry: THREE.BufferGeometry | null) => void;
   setMeshMaterial: (material: THREE.Material | THREE.Material[] | null) => void;
   setMeshBbox: (bbox: THREE.Box3 | null) => void;
@@ -259,6 +279,17 @@ export interface RiggerState {
   setViewportShading: (mode: ViewportShadingMode) => void;
   setCharacterName: (n: string) => void;
   setExportTarget: (target: ExportTarget) => void;
+  setWeightPaintMode: (enabled: boolean) => void;
+  setPaintBrushMode: (mode: PaintBrushMode) => void;
+  setPaintBrushRadius: (r: number) => void;
+  setPaintBrushStrength: (s: number) => void;
+  setPaintMirror: (enabled: boolean) => void;
+  /** Call after mutating skinIndex/skinWeight typed arrays in place to force dependent re-renders. */
+  touchWeights: () => void;
+  pushPaintUndo: (snapshot: WeightSnapshot) => void;
+  undoPaintStroke: () => WeightSnapshot | null;
+  setBlendshapeOverride: (arkitName: string, modelKey: string) => void;
+  clearBlendshapeOverrides: () => void;
   setOption: <
     K extends keyof Pick<
       RiggerState,
@@ -267,6 +298,9 @@ export interface RiggerState {
       | 'bilateralStrength'
       | 'requiredBonesOnly'
       | 'includeSecondaryBones'
+      | 'visibilityGating'
+      | 'weightMethod'
+      | 'voxelResolution'
     >,
   >(
     key: K,
@@ -318,6 +352,16 @@ type RiggerStateData = Omit<
   | 'setViewportShading'
   | 'setCharacterName'
   | 'setExportTarget'
+  | 'setWeightPaintMode'
+  | 'setPaintBrushMode'
+  | 'setPaintBrushRadius'
+  | 'setPaintBrushStrength'
+  | 'setPaintMirror'
+  | 'touchWeights'
+  | 'pushPaintUndo'
+  | 'undoPaintStroke'
+  | 'setBlendshapeOverride'
+  | 'clearBlendshapeOverrides'
   | 'setOption'
   | 'reset'
 >;
@@ -326,6 +370,7 @@ const DEFAULT_STATE: RiggerStateData = {
   // Mesh
   meshFile: null,
   meshUrl: null,
+  meshSideFileUrls: new Map(),
   meshGeometry: null,
   meshMaterial: null,
   meshBbox: null,
@@ -366,6 +411,17 @@ const DEFAULT_STATE: RiggerStateData = {
   bilateralStrength: 0.5,
   requiredBonesOnly: false,
   includeSecondaryBones: false,
+  visibilityGating: true,
+  weightMethod: 'euclidean',
+  voxelResolution: 64,
+  weightPaintMode: false,
+  paintBrushMode: 'add',
+  paintBrushRadius: 0.05,
+  paintBrushStrength: 0.5,
+  paintMirror: true,
+  weightsVersion: 0,
+  paintUndoStack: [],
+  blendshapeOverrides: {},
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -377,12 +433,18 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
 
   // ── Mesh ──────────────────────────────────────────────────────────────────
 
-  setMeshFile: (file) => {
+  setMeshFile: (file, sideFiles = []) => {
     set((s) => {
       if (s.meshUrl) URL.revokeObjectURL(s.meshUrl);
+      for (const url of s.meshSideFileUrls.values()) URL.revokeObjectURL(url);
+      const meshSideFileUrls = new Map<string, string>();
+      for (const sf of sideFiles) {
+        meshSideFileUrls.set(sf.name.toLowerCase(), URL.createObjectURL(sf));
+      }
       return {
         meshFile: file,
         meshUrl: URL.createObjectURL(file),
+        meshSideFileUrls,
         meshGeometry: null,
         meshMaterial: null,
         meshBbox: null,
@@ -428,6 +490,7 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
   clearMesh: () => {
     set((s) => {
       if (s.meshUrl) URL.revokeObjectURL(s.meshUrl);
+      for (const url of s.meshSideFileUrls.values()) URL.revokeObjectURL(url);
       return { ...DEFAULT_STATE };
     });
   },
@@ -647,6 +710,42 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
 
   setExportTarget: (target) => set({ exportTarget: target }),
 
+  // ── Weight Painting ──────────────────────────────────────────────
+  setWeightPaintMode: (enabled) => set((s) => ({
+    weightPaintMode: enabled,
+    showWeightMap: enabled ? true : s.showWeightMap,
+  })),
+
+  setPaintBrushMode: (mode) => set({ paintBrushMode: mode }),
+
+  setPaintBrushRadius: (r) => set({ paintBrushRadius: Math.max(0.005, r) }),
+
+  setPaintBrushStrength: (s) => set({ paintBrushStrength: Math.max(0, Math.min(1, s)) }),
+
+  setPaintMirror: (enabled) => set({ paintMirror: enabled }),
+
+  touchWeights: () => set((s) => ({ weightsVersion: s.weightsVersion + 1 })),
+
+  pushPaintUndo: (snapshot) => set((s) => ({
+    paintUndoStack: [...s.paintUndoStack.slice(-19), snapshot],
+  })),
+
+  undoPaintStroke: () => {
+    let popped: WeightSnapshot | null = null;
+    set((s) => {
+      if (s.paintUndoStack.length === 0) return s;
+      popped = s.paintUndoStack[s.paintUndoStack.length - 1]!;
+      return { paintUndoStack: s.paintUndoStack.slice(0, -1) };
+    });
+    return popped;
+  },
+
+  setBlendshapeOverride: (arkitName, modelKey) => set((s) => ({
+    blendshapeOverrides: { ...s.blendshapeOverrides, [arkitName]: modelKey },
+  })),
+
+  clearBlendshapeOverrides: () => set({ blendshapeOverrides: {} }),
+
   setOption: (key, val) => set({ [key]: val } as Pick<RiggerState, typeof key>),
 
   // ── Reset ─────────────────────────────────────────────────────────────────
@@ -654,6 +753,7 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
   reset: () => {
     set((s) => {
       if (s.meshUrl) URL.revokeObjectURL(s.meshUrl);
+      for (const url of s.meshSideFileUrls.values()) URL.revokeObjectURL(url);
       return { ...DEFAULT_STATE };
     });
   },

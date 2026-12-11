@@ -20,6 +20,8 @@ import {
   type RigBoneName,
 } from '@/lib/rigger/vrmSkeleton';
 import type { FitResult } from '@/lib/rigger/templateFitter';
+import { buildMeshBvh, countSegmentHits, type MeshBvh } from '@/lib/rigger/meshBvh';
+import { transferWeightsGeodesicAsync } from '@/lib/rigger/voxelGeodesic';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -63,6 +65,18 @@ export interface WeightTransferOptions {
    * Default: 0.6.
    */
   regionAffinityStrength?: number;
+
+  /** Penalize bones hidden across exterior air gaps. Default: true. */
+  visibilityGating?: boolean;
+  /** Number of nearest candidates ray-tested per vertex. Default: 8. */
+  visibilityCandidates?: number;
+
+  /** Automatic weight binding algorithm. Default: 'geodesic-voxel'. */
+  weightMethod?: 'geodesic-voxel' | 'euclidean';
+  /** Voxel grid resolution along longest axis for Geodesic Voxel Binding. Default: 64. */
+  voxelResolution?: 64 | 96;
+  /** Geodesic falloff stiffness α ∈ [0..1] (Dionne & de Lasa). Default: 0.5. */
+  geodesicFalloff?: number;
 
   /**
    * Progress callback — called after each batch of vertices.
@@ -114,7 +128,7 @@ interface Segment3 {
   len: number;
 }
 
-interface BoneCache {
+export interface BoneCache {
   index: number;
   name: RigBoneName;
   side: BoneSide;
@@ -464,9 +478,13 @@ function regionAffinityMask(
 // 5. Per-vertex weight scoring & packing (shared by sync and async paths)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Module-level fixed-capacity scratch buffers for zero-GC top-K scoring per vertex.
-const _topBoneIdx = new Int32Array(4);
-const _topScore   = new Float64Array(4);
+// Module-level fixed-capacity scratch buffers for zero-GC candidate scoring.
+const MAX_VISIBILITY_CANDIDATES = 8;
+const _topBoneIdx = new Int32Array(MAX_VISIBILITY_CANDIDATES);
+const _topScore = new Float64Array(MAX_VISIBILITY_CANDIDATES);
+const _topCx = new Float64Array(MAX_VISIBILITY_CANDIDATES);
+const _topCy = new Float64Array(MAX_VISIBILITY_CANDIDATES);
+const _topCz = new Float64Array(MAX_VISIBILITY_CANDIDATES);
 
 const VREGION_INDEX: Readonly<Record<VertexRegion, number>> = {
   spine: 0,
@@ -540,6 +558,7 @@ function scoreVertexAndPack(
   skinWeight: Float32Array,
   boneVertexCounts: Uint32Array,
   boneCount: number,
+  bvh: MeshBvh | null,
 ): void {
   const EPS = 1e-6;
   const affBase = VREGION_INDEX[classifyVertexRegion(px, py, pz, ctx)];
@@ -598,6 +617,7 @@ function scoreVertexAndPack(
       }
       _topScore[pos] = score;
       _topBoneIdx[pos] = boneIndex[bi]!;
+      _topCx[pos] = segAx[bi]! + t * dx; _topCy[pos] = segAy[bi]! + t * dy; _topCz[pos] = segAz[bi]! + t * dz;
     } else if (score > _topScore[maxInfluences - 1]!) {
       let pos = maxInfluences - 1;
       while (pos > 0 && _topScore[pos - 1]! < score) {
@@ -607,6 +627,23 @@ function scoreVertexAndPack(
       }
       _topScore[pos] = score;
       _topBoneIdx[pos] = boneIndex[bi]!;
+      _topCx[pos] = segAx[bi]! + t * dx; _topCy[pos] = segAy[bi]! + t * dy; _topCz[pos] = segAz[bi]! + t * dz;
+    }
+  }
+
+  if (bvh) {
+    for (let i = 0; i < topCount; i++) {
+      const hits = countSegmentHits(bvh, px, py, pz, _topCx[i]!, _topCy[i]!, _topCz[i]!, 2);
+      _topScore[i] *= hits >= 2 ? 0.02 : hits === 1 ? 0.25 : 1;
+    }
+    for (let i = 0; i < topCount - 1; i++) {
+      let best = i;
+      for (let j = i + 1; j < topCount; j++) if (_topScore[j]! > _topScore[best]!) best = j;
+      if (best !== i) {
+        const score = _topScore[i]!, bone = _topBoneIdx[i]!;
+        _topScore[i] = _topScore[best]!; _topBoneIdx[i] = _topBoneIdx[best]!;
+        _topScore[best] = score; _topBoneIdx[best] = bone;
+      }
     }
   }
 
@@ -653,6 +690,7 @@ function scoreVertexAndPack(
 function prepareTransferParams(
   geometry: THREE.BufferGeometry,
   fitResult: FitResult,
+  meshWorldMatrix: THREE.Matrix4,
   options: WeightTransferOptions,
 ) {
   const posAttr = geometry.getAttribute('position');
@@ -673,6 +711,7 @@ function prepareTransferParams(
   const flatBones = flattenBoneCache(boneCache, regionStrength);
   const boneCount = fitResult.built.bones.length;
   const ctx = buildRegionContext(fitResult);
+  const bvh = options.visibilityGating === false ? null : buildMeshBvh(geometry, meshWorldMatrix);
 
   const skinIndex = new Uint16Array(vertexCount * 4);
   const skinWeight = new Float32Array(vertexCount * 4);
@@ -686,6 +725,7 @@ function prepareTransferParams(
     bilateralStrength,
     batchSize,
     onProgress,
+    boneCache,
     flatBones,
     boneCount,
     ctx,
@@ -693,6 +733,7 @@ function prepareTransferParams(
     skinIndex,
     skinWeight,
     boneVertexCounts,
+    bvh,
   };
 }
 
@@ -706,7 +747,7 @@ export function transferWeights(
   meshWorldMatrix: THREE.Matrix4 = new THREE.Matrix4(),
   options: WeightTransferOptions = {},
 ): WeightTransferResult {
-  const p = prepareTransferParams(geometry, fitResult, options);
+  const p = prepareTransferParams(geometry, fitResult, meshWorldMatrix, options);
   const vWorld = new THREE.Vector3();
 
   for (let vi = 0; vi < p.vertexCount; vi++) {
@@ -726,6 +767,7 @@ export function transferWeights(
       p.skinWeight,
       p.boneVertexCounts,
       p.boneCount,
+      p.bvh,
     );
 
     if (p.onProgress && (vi + 1) % p.batchSize === 0) {
@@ -771,7 +813,44 @@ export async function transferWeightsAsync(
   meshWorldMatrix: THREE.Matrix4 = new THREE.Matrix4(),
   options: WeightTransferOptions = {},
 ): Promise<WeightTransferResult> {
-  const p = prepareTransferParams(geometry, fitResult, options);
+  const p = prepareTransferParams(geometry, fitResult, meshWorldMatrix, options);
+
+  if (options.weightMethod === 'geodesic-voxel') {
+    return transferWeightsGeodesicAsync({
+      geometry,
+      meshWorldMatrix,
+      boneCache: p.boneCache,
+      boneCount: p.boneCount,
+      resolution: options.voxelResolution ?? 64,
+      falloff: options.geodesicFalloff ?? 0.5,
+      maxInfluences: p.maxInfluences,
+      minWeight: p.minWeight,
+      onProgress: p.onProgress,
+      onFallbackVertex: (vi, px, py, pz) => {
+        scoreVertexAndPack(
+          vi,
+          px,
+          py,
+          pz,
+          p.flatBones,
+          p.ctx,
+          p.falloffExp,
+          p.bilateralStrength,
+          p.maxInfluences,
+          p.minWeight,
+          p.skinIndex,
+          p.skinWeight,
+          p.boneVertexCounts,
+          p.boneCount,
+          p.bvh,
+        );
+      },
+      skinIndex: p.skinIndex,
+      skinWeight: p.skinWeight,
+      boneVertexCounts: p.boneVertexCounts,
+    });
+  }
+
   const vWorld = new THREE.Vector3();
   let vi = 0;
 
@@ -794,6 +873,7 @@ export async function transferWeightsAsync(
         p.skinWeight,
         p.boneVertexCounts,
         p.boneCount,
+        p.bvh,
       );
     }
     if (p.onProgress) p.onProgress(vi / p.vertexCount);
