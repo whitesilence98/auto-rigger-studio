@@ -909,7 +909,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
       {loadedObject && (
         <primitive
           object={loadedObject}
-          visible={!(stage === 'done' && skinnedMesh && testAnimation !== 'tpose')}
+          visible={!(stage === 'done' && skinnedMesh && (testAnimation !== 'tpose' || paintActive))}
           onPointerDown={paintActive ? handlePaintPointerDown : handleMeshPointerDown}
           onPointerUp={paintActive ? handlePaintPointerUp : handleMeshPointerUp}
           onPointerMissed={handleMissed}
