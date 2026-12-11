@@ -547,52 +547,78 @@ export async function transferWeightsGeodesicAsync(
   const EPS = 1e-5;
   const v = new THREE.Vector3();
 
+  // Trilinear-interpolated falloff across the 8 surrounding voxel corners —
+  // sampling a single nearest voxel (the old behaviour) makes every vertex
+  // inside the same ~cellSize cell share byte-identical weights, which reads
+  // as hard "square pixel" blocking on organic meshes. Blending 8 corners'
+  // per-bone falloff scores removes the blocking without needing a finer grid.
+  const cornerBone: number[] = [];
+  const cornerWeight: number[] = [];
+
   for (let vi = 0; vi < vertexCount; vi++) {
     v.fromBufferAttribute(posAttr, vi).applyMatrix4(meshWorldMatrix);
-    const gx = Math.floor((v.x - originX) * invCell);
-    const gy = Math.floor((v.y - originY) * invCell);
-    const gz = Math.floor((v.z - originZ) * invCell);
-    const voxelIdx = findNearestSolidVoxel(vol, gx, gy, gz, 3);
+    const ux = (v.x - originX) * invCell - 0.5;
+    const uy = (v.y - originY) * invCell - 0.5;
+    const uz = (v.z - originZ) * invCell - 0.5;
+    const x0 = Math.floor(ux), y0 = Math.floor(uy), z0 = Math.floor(uz);
+    const fx = ux - x0, fy = uy - y0, fz = uz - z0;
 
-    if (voxelIdx < 0 || !Number.isFinite(topDist[voxelIdx * 4]!)) {
-      // Disconnected floating island (e.g. detached prop/hair) → Euclidean fallback
-      onFallbackVertex(vi, v.x, v.y, v.z);
-      continue;
-    }
-
-    const vBase = voxelIdx * 4;
+    cornerBone.length = 0;
+    cornerWeight.length = 0;
     const oBase = vi * 4;
-    let sum = 0;
-    let count = 0;
 
-    for (let s = 0; s < maxInfluences; s++) {
-      const d = topDist[vBase + s]!;
-      if (!Number.isFinite(d)) break;
-      // Dionne & de Lasa (2013) closed-form geodesic falloff
-      const denom = oneMinusAlpha * d + alpha * d * d + EPS;
-      const w = 1 / (denom * denom);
-      skinIndex[oBase + s] = topIdx[vBase + s]!;
-      skinWeight[oBase + s] = w;
-      sum += w;
-      count++;
+    for (let cz = 0; cz <= 1; cz++) {
+      const wz = cz === 0 ? 1 - fz : fz;
+      for (let cy = 0; cy <= 1; cy++) {
+        const wy = cy === 0 ? 1 - fy : fy;
+        for (let cx = 0; cx <= 1; cx++) {
+          const wx = cx === 0 ? 1 - fx : fx;
+          const trilinear = wx * wy * wz;
+          if (trilinear <= 1e-6) continue;
+          const voxelIdx = findNearestSolidVoxel(vol, x0 + cx, y0 + cy, z0 + cz, 2);
+          if (voxelIdx < 0 || !Number.isFinite(topDist[voxelIdx * 4]!)) continue;
+          const vBase = voxelIdx * 4;
+          for (let s = 0; s < maxInfluences; s++) {
+            const d = topDist[vBase + s]!;
+            if (!Number.isFinite(d)) break;
+            // Dionne & de Lasa (2013) closed-form geodesic falloff
+            const denom = oneMinusAlpha * d + alpha * d * d + EPS;
+            const w = trilinear / (denom * denom);
+            const boneIdx = topIdx[vBase + s]!;
+            const existing = cornerBone.indexOf(boneIdx);
+            if (existing >= 0) cornerWeight[existing] = cornerWeight[existing]! + w;
+            else { cornerBone.push(boneIdx); cornerWeight.push(w); }
+          }
+        }
+      }
     }
 
-    if (sum <= 0 || count === 0) {
+    if (cornerBone.length === 0) {
       onFallbackVertex(vi, v.x, v.y, v.z);
       continue;
     }
 
-    const invSum = 1 / sum;
+    // Keep the top `maxInfluences` blended bones, normalize to sum 1.
+    const order = cornerBone.map((_, i) => i).sort((a, b) => cornerWeight[b]! - cornerWeight[a]!);
+    const count = Math.min(maxInfluences, order.length);
+    let sum = 0;
+    for (let s = 0; s < count; s++) sum += cornerWeight[order[s]!]!;
+
     let renormSum = 0;
     for (let s = 0; s < count; s++) {
-      const wn = skinWeight[oBase + s]! * invSum;
+      const wn = sum > 0 ? cornerWeight[order[s]!]! / sum : 0;
       if (wn < minWeight && s > 0) {
         skinIndex[oBase + s] = 0;
         skinWeight[oBase + s] = 0;
       } else {
+        skinIndex[oBase + s] = cornerBone[order[s]!]!;
         skinWeight[oBase + s] = wn;
         renormSum += wn;
       }
+    }
+    for (let s = count; s < 4; s++) {
+      skinIndex[oBase + s] = 0;
+      skinWeight[oBase + s] = 0;
     }
     if (renormSum > 0 && renormSum !== 1) {
       const invR = 1 / renormSum;
