@@ -740,22 +740,11 @@ export function LandmarkEditor({
         />
       )}
 
-      {/* Symmetry mirror link line while dragging L/R joint pairs */}
-      {symmetryLine && (
-        <Line
-          points={[symmetryLine.a, symmetryLine.b]}
-          color={symmetryLine.color}
-          lineWidth={1.5}
-          dashed
-          dashSize={0.03}
-          gapSize={0.02}
-          transparent
-          opacity={0.85}
-        />
-      )}
-
       {/* Placed callout landmark handles */}
       {visibleLandmarkIds.map((id) => {
+        if (draggingId && id !== draggingId && !(useSymmetry && MIRROR_PAIR[draggingId] === id)) {
+          return null;
+        }
         const pos = visibleLandmarks[id];
         const callout = calloutMap.get(id);
         if (!pos || !callout) return null;

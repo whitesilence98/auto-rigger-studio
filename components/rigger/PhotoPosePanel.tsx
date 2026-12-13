@@ -149,7 +149,6 @@ export function PhotoPosePanel({
   const testAnimation = useRiggerStore((s) => s.testAnimation);
   const setTestAnimation = useRiggerStore((s) => s.setTestAnimation);
 
-  const [collapsed, setCollapsed] = useState(false);
   const [overlayMode, setOverlayMode] = useState<'none' | 'body' | 'face' | 'both'>('both');
   const [enableFaceTracking, setEnableFaceTracking] = useState(true);
   const [videoPlaying, setVideoPlaying] = useState(true);
@@ -258,23 +257,6 @@ export function PhotoPosePanel({
     }
   };
 
-  if (collapsed) {
-    return (
-      <div className="pointer-events-auto">
-        <button
-          type="button"
-          onClick={() => setCollapsed(false)}
-          title="Expand Photo / Video Pose Controller"
-          className="flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-950/90 px-2.5 py-1.5 text-[10.5px] font-semibold text-zinc-200 hover:text-white hover:border-sky-500/60 shadow-xl backdrop-blur-md transition-colors"
-        >
-          <span className="text-sky-400">«</span>
-          <span>Photo / Video</span>
-          {isActive && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
-        </button>
-      </div>
-    );
-  }
-
   const activeLms = videoMedia ? videoOverlayLms : photoPose?.landmarks2d ?? null;
   const overlay = activeLms ? buildOpenPoseSegments(activeLms) : null;
   // `photoFaceVersion` has no reads of its own — it exists purely so this render
@@ -303,14 +285,6 @@ export function PhotoPosePanel({
             Active
           </span>
         )}
-        <button
-          type="button"
-          onClick={() => setCollapsed(true)}
-          title="Collapse Photo / Video Pose"
-          className="ml-auto rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
-        >
-          »
-        </button>
       </div>
 
       {/* Hidden file input */}

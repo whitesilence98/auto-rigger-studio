@@ -335,6 +335,23 @@ const _newWorldQ = new THREE.Quaternion();
 const _targetLocalQ = new THREE.Quaternion();
 const _prevQuats = new Map<string, THREE.Quaternion>();
 const _backYawQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+const _footL = new THREE.Vector3();
+const _footR = new THREE.Vector3();
+
+/** Translate the root (hips) so the lowest foot/toe touches y = 0, undoing MediaPipe depth-driven lean/float. */
+function groundToFloor(boneMap: Map<string, THREE.Bone>): void {
+  const hips = boneMap.get('hips');
+  const leftFoot = boneMap.get('leftToes') ?? boneMap.get('leftFoot');
+  const rightFoot = boneMap.get('rightToes') ?? boneMap.get('rightFoot');
+  if (!hips || !leftFoot || !rightFoot) return;
+  const restY = (hips as unknown as { _restY?: number })._restY ?? hips.position.y;
+  hips.position.y = restY;
+  hips.updateMatrixWorld(true);
+  leftFoot.getWorldPosition(_footL);
+  rightFoot.getWorldPosition(_footR);
+  hips.position.y -= Math.min(_footL.y, _footR.y);
+  hips.updateMatrixWorld(true);
+}
 
 /**
  * Apply 3D world landmarks onto a rigged Three.js VRM skeleton.
@@ -416,6 +433,8 @@ export function applyPoseFrame(
 
     bone.updateMatrixWorld(true);
   }
+
+  groundToFloor(boneMap);
 }
 
 /**

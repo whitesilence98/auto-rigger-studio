@@ -6,7 +6,6 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls, GizmoHelper, GizmoViewport, Environment, Lightformer } from '@react-three/drei';
 import { GLTFLoader, OBJLoader, FBXLoader, MTLLoader, type MaterialCreator } from 'three-stdlib';
 import { useRiggerStore, type SceneTreeNode } from '@/lib/rigger/store';
-import { SceneOutliner } from '@/components/rigger/SceneOutliner';
 import { PhotoPosePanel, type VideoMediaState } from '@/components/rigger/PhotoPosePanel';
 import { getActiveLandmarkIds, nextUnplacedLandmark, type LandmarkId, type VrmBoneName } from '@/lib/rigger/vrmSkeleton';
 import { SkeletonOverlay } from '@/components/rigger/SkeletonOverlay';
@@ -1172,9 +1171,8 @@ export function RiggerCanvas() {
         domHandlesRef={loupeDomRef}
       />
 
-      {/* Right-side floating stack: Scene Outliner + Photo Pose Controller */}
+      {/* Right-side floating stack: Photo Pose Controller */}
       <div className="absolute top-14 right-3 z-20 flex flex-col items-end gap-2 pointer-events-none">
-        <SceneOutliner />
         <PhotoPosePanel
           photoPose={photoPose}
           videoMedia={videoMedia}
