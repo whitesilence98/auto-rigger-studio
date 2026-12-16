@@ -415,6 +415,9 @@ export interface GeodesicBindParams {
   falloff: number; // Dionne & de Lasa alpha in [0..1], default 0.5
   maxInfluences: number;
   minWeight: number;
+  midX?: number;
+  hipWidth?: number;
+  bilateralStrength?: number;
   onProgress?: (progress: number) => void;
   /** Called for any vertex on a disconnected island unreachable from all bones. */
   onFallbackVertex: (vi: number, px: number, py: number, pz: number) => void;
@@ -435,6 +438,9 @@ export async function transferWeightsGeodesicAsync(
     falloff,
     maxInfluences,
     minWeight,
+    midX = 0,
+    hipWidth = 0.2,
+    bilateralStrength = 0.85,
     onProgress,
     onFallbackVertex,
     skinIndex,
@@ -552,6 +558,16 @@ export async function transferWeightsGeodesicAsync(
   // inside the same ~cellSize cell share byte-identical weights, which reads
   // as hard "square pixel" blocking on organic meshes. Blending 8 corners'
   // per-bone falloff scores removes the blocking without needing a finer grid.
+  // Precompute per-bone bilateral side (+1 = left, -1 = right, 0 = centre)
+  // so close limbs (e.g. feet/thighs/hands) never bleed weights across air gaps
+  // when coarse voxels bridge or trilinear corners sample the opposite limb.
+  const boneSide = new Int8Array(boneCount);
+  for (const bc of boneCache) {
+    boneSide[bc.index] = bc.side === 'left' ? 1 : bc.side === 'right' ? -1 : 0;
+  }
+  const bilateralBand = Math.max(0.015, hipWidth * 0.08);
+  const inv2Band = 1 / (2 * bilateralBand);
+
   const cornerBone: number[] = [];
   const cornerWeight: number[] = [];
 
@@ -562,6 +578,16 @@ export async function transferWeightsGeodesicAsync(
     const uz = (v.z - originZ) * invCell - 0.5;
     const x0 = Math.floor(ux), y0 = Math.floor(uy), z0 = Math.floor(uz);
     const fx = ux - x0, fy = uy - y0, fz = uz - z0;
+
+    let maskLeft = 1.0;
+    let maskRight = 1.0;
+    if (bilateralStrength > 0) {
+      const relX = v.x - midX;
+      const tL = Math.max(0, Math.min(1, (relX + bilateralBand) * inv2Band));
+      maskLeft = tL <= 0 ? 0 : 1.0 - bilateralStrength * (1.0 - tL * tL * (3 - 2 * tL));
+      const tR = Math.max(0, Math.min(1, (-relX + bilateralBand) * inv2Band));
+      maskRight = tR <= 0 ? 0 : 1.0 - bilateralStrength * (1.0 - tR * tR * (3 - 2 * tR));
+    }
 
     cornerBone.length = 0;
     cornerWeight.length = 0;
@@ -581,10 +607,13 @@ export async function transferWeightsGeodesicAsync(
           for (let s = 0; s < maxInfluences; s++) {
             const d = topDist[vBase + s]!;
             if (!Number.isFinite(d)) break;
+            const boneIdx = topIdx[vBase + s]!;
+            const side = boneSide[boneIdx]!;
+            const bMask = side === 1 ? maskLeft : side === -1 ? maskRight : 1.0;
+            if (bMask <= 1e-4) continue;
             // Dionne & de Lasa (2013) closed-form geodesic falloff
             const denom = oneMinusAlpha * d + alpha * d * d + EPS;
-            const w = trilinear / (denom * denom);
-            const boneIdx = topIdx[vBase + s]!;
+            const w = (trilinear * bMask) / (denom * denom);
             const existing = cornerBone.indexOf(boneIdx);
             if (existing >= 0) cornerWeight[existing] = cornerWeight[existing]! + w;
             else { cornerBone.push(boneIdx); cornerWeight.push(w); }

@@ -825,6 +825,9 @@ export async function transferWeightsAsync(
       falloff: options.geodesicFalloff ?? 0.5,
       maxInfluences: p.maxInfluences,
       minWeight: p.minWeight,
+      midX: p.ctx.midX,
+      hipWidth: p.ctx.hipWidth,
+      bilateralStrength: p.bilateralStrength,
       onProgress: p.onProgress,
       onFallbackVertex: (vi, px, py, pz) => {
         scoreVertexAndPack(
