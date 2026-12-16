@@ -39,7 +39,7 @@ const FBX_TIME_PER_SEC = 46_186_158_000;
 const EXPORT_FPS = 30;
 const MAX_EMBEDDED_TEX_SIZE = 2048;
 
-export type FbxAnimationClipOption = 'idle' | 'walk' | 'run' | 'all';
+export type FbxAnimationClipOption = 'idle' | 'walk' | 'run';
 
 export interface RiggedFbxExportOptions {
   /** Character / root name written inside the FBX scene graph. Default: 'Character'. */
@@ -48,8 +48,8 @@ export interface RiggedFbxExportOptions {
   target?: ExportTarget;
   /** Whether to bake animation curve stack(s) into the FBX. Default: false. */
   includeAnimation?: boolean;
-  /** Which procedural test clip(s) to bake when `includeAnimation` is true. Default: 'walk'. */
-  animationClip?: FbxAnimationClipOption;
+  /** Which procedural test clip(s) to bake when `includeAnimation` is true. Default: ['walk']. */
+  animationClips?: FbxAnimationClipOption[];
   /** Trigger browser download automatically. Default: true. */
   download?: boolean;
 }
@@ -247,10 +247,9 @@ function unwrapDeg(prev: number, next: number): number {
 
 function bakeTakes(
   fitClone: FitResult,
-  option: FbxAnimationClipOption,
+  clips: FbxAnimationClipOption[],
 ): BakedTake[] {
-  const modes: Array<Exclude<TestAnimationMode, 'tpose'>> =
-    option === 'all' ? ['idle', 'walk', 'run'] : [option];
+  const modes: FbxAnimationClipOption[] = clips.length ? Array.from(new Set(clips)) : ['walk'];
 
   const { bones, boneMap } = fitClone.built;
   const boneNameList = bones.map((b) => b.name);
@@ -379,7 +378,7 @@ export function buildRiggedFbxString(
   const scaleFactor = profile.scaleFactor;
   const unitScaleFactor = profile.unitScaleFactor;
   const includeAnimation = options.includeAnimation ?? false;
-  const animOption: FbxAnimationClipOption = options.animationClip ?? 'walk';
+  const animClips: FbxAnimationClipOption[] = options.animationClips?.length ? options.animationClips : ['walk'];
   const doAnim = includeAnimation;
 
   // Work on isolated rest-pose clone of fitResult so live canvas preview is never mutated.
@@ -389,7 +388,7 @@ export function buildRiggedFbxString(
   const vrmBones = fitClone.built.bones;
   const numVrmBones = vrmBones.length;
 
-  const takes = doAnim ? bakeTakes(fitClone, animOption) : [];
+  const takes = doAnim ? bakeTakes(fitClone, animClips) : [];
 
   // Convert local positions + baked translation tracks into target engine units (e.g. cm for UE5)
   if (scaleFactor !== 1) {

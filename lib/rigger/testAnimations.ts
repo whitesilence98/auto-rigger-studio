@@ -29,7 +29,23 @@ export { getGlbAnimationDuration, preloadGlbAnimations };
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type TestAnimationMode = 'tpose' | 'idle' | 'walk' | 'run' | 'greeting' | 'jump' | 'wave' | 'clap' | 'photo';
+export type TestAnimationMode =
+  | 'tpose' | 'idle' | 'walk' | 'run' | 'greeting' | 'jump' | 'wave' | 'clap' | 'photo'
+  | 'crouch' | 'jab' | 'cross' | 'hook' | 'hitHead' | 'hitChest' | 'knockback' | 'getUp' | 'slash'
+  | 'dance' | 'interact' | 'pickUp' | 'sitDown' | 'standUp' | 'blockSword' | 'deathFall' | 'dodgeRoll'
+  | 'idleFolded' | 'idleRelaxed' | 'idleSitting' | 'idleTalking' | 'idleSword' | 'idleZombie'
+  | 'jumpAir' | 'jumpLanding' | 'jumpTakeOff' | 'climb' | 'jogForward' | 'sprint' | 'zombieScratch'
+  | 'walkCarrying' | 'walkCrouched' | 'walkFormal' | 'walkForward' | 'walkZombie';
+
+/** Modes played back verbatim from a loaded GLB/VRMA clip (see `applyGlbTestAnimation`); hold rest pose while loading. */
+const GLB_PLAYBACK_MODES = new Set<TestAnimationMode>([
+  'greeting', 'jump', 'wave', 'clap',
+  'crouch', 'jab', 'cross', 'hook', 'hitHead', 'hitChest', 'knockback', 'getUp', 'slash',
+  'dance', 'interact', 'pickUp', 'sitDown', 'standUp', 'blockSword', 'deathFall', 'dodgeRoll',
+  'idleFolded', 'idleRelaxed', 'idleSitting', 'idleTalking', 'idleSword', 'idleZombie',
+  'jumpAir', 'jumpLanding', 'jumpTakeOff', 'climb', 'jogForward', 'sprint', 'zombieScratch',
+  'walkCarrying', 'walkCrouched', 'walkFormal', 'walkForward', 'walkZombie',
+]);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -208,7 +224,7 @@ export function driveTestAnimation<TName extends string = RigBoneName>(
   // ── Idle: relaxed pose-relative arms + gentle breathing ─────────────────
   // VRMA mocap clips only; hold rest pose while loading
   // instead of falling through to the walk/run gait below.
-  if (mode === 'greeting' || mode === 'jump' || mode === 'wave' || mode === 'clap') {
+  if (GLB_PLAYBACK_MODES.has(mode)) {
     for (const [name] of restQuats) {
       const bone = boneMap.get(name);
       const rest = restQuats.get(name);

@@ -9,12 +9,22 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three-stdlib';
 
-export type GlbLocomotionId = 'idle' | 'walk' | 'run' | 'greeting' | 'jump' | 'wave' | 'clap';
+export type GlbLocomotionId =
+  | 'idle' | 'walk' | 'run' | 'greeting' | 'jump' | 'wave' | 'clap'
+  | 'crouch' | 'jab' | 'cross' | 'hook' | 'hitHead' | 'hitChest' | 'knockback' | 'getUp' | 'slash'
+  | 'dance' | 'interact' | 'pickUp' | 'sitDown' | 'standUp' | 'blockSword' | 'deathFall' | 'dodgeRoll'
+  | 'idleFolded' | 'idleRelaxed' | 'idleSitting' | 'idleTalking' | 'idleSword' | 'idleZombie'
+  | 'jumpAir' | 'jumpLanding' | 'jumpTakeOff' | 'climb' | 'jogForward' | 'sprint' | 'zombieScratch'
+  | 'walkCarrying' | 'walkCrouched' | 'walkFormal' | 'walkForward' | 'walkZombie';
 
 // 'greeting' (`idle_loop.vrma`, pixiv/ChatVRM) and 'jump'/'wave'/'clap'
 // (`Jump.vrma`/`Goodbye.vrma`/`Clapping.vrma`, tk256ailab/vrm-viewer) are real
 // VRMA motion clips. A `.vrma` file is a GLB with a `VRMC_vrm_animation`
 // extension, loaded via the same GLTFLoader + bakeSourceClip() path.
+//
+// 'crouch'..'slash' are UE4/5-Mannequin-skeleton clips from the KinemIQ Free
+// Animation Pack (CC0, motion by Quaternius) — resolved via
+// `collectNodesByUeMannequinAlias()` instead of exact VRM bone names.
 export const GLB_ANIMATION_URLS: Record<GlbLocomotionId, string> = {
   idle: '/assets/animations/idle.glb',
   walk: '/assets/animations/walk.glb',
@@ -23,6 +33,41 @@ export const GLB_ANIMATION_URLS: Record<GlbLocomotionId, string> = {
   jump: '/assets/animations/jump.vrma',
   wave: '/assets/animations/wave.vrma',
   clap: '/assets/animations/clap.vrma',
+  crouch: '/assets/animations/kinemiq/Idle_crouching.glb',
+  jab: '/assets/animations/kinemiq/Punch_jab_left_2.glb',
+  cross: '/assets/animations/kinemiq/Punch_cross_right_2.glb',
+  hook: '/assets/animations/kinemiq/Punch_hook_right_2.glb',
+  hitHead: '/assets/animations/kinemiq/Hit_to_the_head.glb',
+  hitChest: '/assets/animations/kinemiq/Hit_to_the_chest.glb',
+  knockback: '/assets/animations/kinemiq/Hit_knockback.glb',
+  getUp: '/assets/animations/kinemiq/Move_get_up_from_the_ground.glb',
+  slash: '/assets/animations/kinemiq/Sword_slash.glb',
+  dance: '/assets/animations/kinemiq/Action_dance.glb',
+  interact: '/assets/animations/kinemiq/Action_interact.glb',
+  pickUp: '/assets/animations/kinemiq/Action_pick_up_from_a_table.glb',
+  sitDown: '/assets/animations/kinemiq/Action_sit_down.glb',
+  standUp: '/assets/animations/kinemiq/Action_stand_up_from_sitting.glb',
+  blockSword: '/assets/animations/kinemiq/Block_with_the_sword.glb',
+  deathFall: '/assets/animations/kinemiq/Death_fall_backwards.glb',
+  dodgeRoll: '/assets/animations/kinemiq/Dodge_roll.glb',
+  idleFolded: '/assets/animations/kinemiq/Idle_arms_folded_waiting.glb',
+  idleRelaxed: '/assets/animations/kinemiq/Idle_relaxed.glb',
+  idleSitting: '/assets/animations/kinemiq/Idle_sitting.glb',
+  idleTalking: '/assets/animations/kinemiq/Idle_talking.glb',
+  idleSword: '/assets/animations/kinemiq/Idle_with_a_sword.glb',
+  idleZombie: '/assets/animations/kinemiq/Idle_zombie.glb',
+  jumpAir: '/assets/animations/kinemiq/Jump_in_the_air.glb',
+  jumpLanding: '/assets/animations/kinemiq/Jump_landing.glb',
+  jumpTakeOff: '/assets/animations/kinemiq/Jump_take_off.glb',
+  climb: '/assets/animations/kinemiq/Move_climb_up_1_m.glb',
+  jogForward: '/assets/animations/kinemiq/Run_jog_forwards.glb',
+  sprint: '/assets/animations/kinemiq/Run_sprint.glb',
+  zombieScratch: '/assets/animations/kinemiq/Strike_zombie_scratch.glb',
+  walkCarrying: '/assets/animations/kinemiq/Walk_carrying.glb',
+  walkCrouched: '/assets/animations/kinemiq/Walk_crouched_forwards.glb',
+  walkFormal: '/assets/animations/kinemiq/Walk_formal.glb',
+  walkForward: '/assets/animations/kinemiq/Walk_forwards.glb',
+  walkZombie: '/assets/animations/kinemiq/Walk_zombie_forwards.glb',
 };
 
 const SAMPLE_FPS = 30;
@@ -85,6 +130,32 @@ const VRM_SEGMENT_CHILD: Readonly<Record<string, string>> = {
   rightLowerArm: 'rightHand',
 };
 
+/** UE4/5 Mannequin skeleton bone name -> VRM bone name (KinemIQ pack). */
+const UE_MANNEQUIN_TO_VRM: Readonly<Record<string, string>> = {
+  pelvis: 'hips',
+  spine_01: 'spine',
+  spine_02: 'chest',
+  spine_03: 'upperChest',
+  neck_01: 'neck',
+  Head: 'head',
+  clavicle_l: 'leftShoulder',
+  upperarm_l: 'leftUpperArm',
+  lowerarm_l: 'leftLowerArm',
+  hand_l: 'leftHand',
+  clavicle_r: 'rightShoulder',
+  upperarm_r: 'rightUpperArm',
+  lowerarm_r: 'rightLowerArm',
+  hand_r: 'rightHand',
+  thigh_l: 'leftUpperLeg',
+  calf_l: 'leftLowerLeg',
+  foot_l: 'leftFoot',
+  ball_l: 'leftToes',
+  thigh_r: 'rightUpperLeg',
+  calf_r: 'rightLowerLeg',
+  foot_r: 'rightFoot',
+  ball_r: 'rightToes',
+};
+
 interface BakedGlbClip {
   id: GlbLocomotionId;
   name: string;
@@ -116,6 +187,17 @@ function collectNodesByName(root: THREE.Object3D): Map<string, THREE.Object3D> {
     }
   });
   return map;
+}
+
+/** Resolves a UE4/5 Mannequin-named skeleton (e.g. KinemIQ pack) to VRM bone names. */
+function collectNodesByUeMannequinAlias(root: THREE.Object3D): Map<string, THREE.Object3D> | null {
+  const byName = collectNodesByName(root);
+  const map = new Map<string, THREE.Object3D>();
+  for (const [ueName, vrmName] of Object.entries(UE_MANNEQUIN_TO_VRM)) {
+    const node = byName.get(ueName);
+    if (node) map.set(vrmName, node);
+  }
+  return map.size > 0 ? map : null;
 }
 
 /**
@@ -158,7 +240,7 @@ function bakeSourceClip(
 ): BakedGlbClip {
   const scene = gltf.scene;
   scene.updateMatrixWorld(true);
-  const nodes = collectNodesByVrmHumanBones(gltf) ?? collectNodesByName(scene);
+  const nodes = collectNodesByVrmHumanBones(gltf) ?? collectNodesByUeMannequinAlias(scene) ?? collectNodesByName(scene);
 
   const srcRestWorldQuat: Record<string, THREE.Quaternion> = {};
   const srcRestWorldPos: Record<string, THREE.Vector3> = {};
@@ -281,15 +363,9 @@ export async function loadGlbAnimation(id: GlbLocomotionId): Promise<BakedGlbCli
 
 /** Preloads all locomotion & VRMA clips. */
 export function preloadGlbAnimations(): Promise<(BakedGlbClip | null)[]> {
-  return Promise.all([
-    loadGlbAnimation('idle'),
-    loadGlbAnimation('walk'),
-    loadGlbAnimation('run'),
-    loadGlbAnimation('greeting'),
-    loadGlbAnimation('jump'),
-    loadGlbAnimation('wave'),
-    loadGlbAnimation('clap'),
-  ]);
+  return Promise.all(
+    (Object.keys(GLB_ANIMATION_URLS) as GlbLocomotionId[]).map((id) => loadGlbAnimation(id)),
+  );
 }
 
 /** Returns the already-cached baked GLB clip synchronously, or null while loading. */

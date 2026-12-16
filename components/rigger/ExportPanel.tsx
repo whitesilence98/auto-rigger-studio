@@ -11,6 +11,13 @@ import { packGeometryAndMaterialsIntoAtlas, isDefaultPackableMaterial } from '@/
 import { isVrmBoneName } from '@/lib/rigger/vrmSkeleton';
 import type { TestAnimationMode } from '@/lib/rigger/testAnimations';
 
+const EXTRA_KINEMIQ_MODES: TestAnimationMode[] = [
+  'dance', 'interact', 'pickUp', 'sitDown', 'standUp', 'blockSword', 'deathFall', 'dodgeRoll',
+  'idleFolded', 'idleRelaxed', 'idleSitting', 'idleTalking', 'idleSword', 'idleZombie',
+  'jumpAir', 'jumpLanding', 'jumpTakeOff', 'climb', 'jogForward', 'sprint', 'zombieScratch',
+  'walkCarrying', 'walkCrouched', 'walkFormal', 'walkForward', 'walkZombie',
+];
+
 function stripVertexColors(mat: THREE.Material): THREE.Material {
   const cloned = mat.clone();
   cloned.vertexColors = false;
@@ -105,8 +112,8 @@ export function ExportPanel() {
 
   const weights = smoothWeights || rawWeights;
 
-  const [animClip, setAnimClip] = useState<FbxAnimationClipOption>(() =>
-    testAnimation === 'tpose' ? 'walk' : testAnimation,
+  const [animClips, setAnimClips] = useState<FbxAnimationClipOption[]>(() =>
+    testAnimation === 'tpose' ? ['walk'] : [testAnimation],
   );
   const [busyAction, setBusyAction] = useState<'glb' | 'fbx-skel' | 'fbx-anim' | 'atlas-glb' | 'atlas-fbx' | 'static-glb' | null>(null);
   const [lastGlbSummary, setLastGlbSummary] = useState<string | null>(null);
@@ -179,13 +186,13 @@ export function ExportPanel() {
   const vrmCount = fitResult.built.bones.filter((b) => isVrmBoneName(b.name)).length;
   const secCount = fitResult.built.bones.length - vrmCount;
 
-  const handleSelectAnimClip = (choice: FbxAnimationClipOption) => {
-    setAnimClip(choice);
-    if (choice !== 'all') {
-      setTestAnimation(choice);
-    } else if (testAnimation === 'tpose') {
-      setTestAnimation('walk');
-    }
+  const handleToggleAnimClip = (choice: FbxAnimationClipOption) => {
+    setAnimClips((prev) => {
+      const next = prev.includes(choice) ? prev.filter((c) => c !== choice) : [...prev, choice];
+      const finalClips = next.length ? next : [choice];
+      if (!prev.includes(choice)) setTestAnimation(choice); // preview the newly added clip
+      return finalClips;
+    });
   };
 
   const handleDownloadGlb = async () => {
@@ -237,7 +244,7 @@ export function ExportPanel() {
           name: safeName,
           target: exportTarget,
           includeAnimation: true,
-          animationClip: animClip,
+          animationClips: animClips,
           download: true,
         });
         const mb = (res.byteLength / 1_048_576).toFixed(2);
@@ -378,19 +385,18 @@ export function ExportPanel() {
           {activeProfile.badgeText} · 30 FPS
         </span>
       </div>
-      <div className="grid grid-cols-4 gap-1">
+      <div className="grid grid-cols-3 gap-1">
         {([
           ['idle', 'Idle'],
           ['walk', 'Walk'],
           ['run',  'Run'],
-          ['all',  'All 3'],
         ] as [FbxAnimationClipOption, string][]).map(([val, label]) => (
           <button
             key={val}
             type="button"
-            onClick={() => handleSelectAnimClip(val)}
+            onClick={() => handleToggleAnimClip(val)}
             className={`min-h-[26px] py-1 text-[10px] font-semibold rounded-lg border transition-all ${
-              animClip === val
+              animClips.includes(val)
                 ? 'border-purple-400 bg-purple-950/60 text-purple-200'
                 : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
             }`}
@@ -399,6 +405,7 @@ export function ExportPanel() {
           </button>
         ))}
       </div>
+      <p className="text-[9px] text-zinc-500 -mt-1">Tap to select multiple &mdash; each becomes a separate take in the FBX.</p>
       <button
         type="button"
         disabled={busyAction !== null}
@@ -408,7 +415,7 @@ export function ExportPanel() {
         <span>
           {busyAction === 'fbx-anim'
             ? '⏳ Baking Animation FBX…'
-            : `⬇ Download ${activeProfile.shortLabel} FBX + ${animClip === 'all' ? 'All Clips' : animClip.charAt(0).toUpperCase() + animClip.slice(1)}`}
+            : `⬇ Download ${activeProfile.shortLabel} FBX + ${animClips.map((c) => c.charAt(0).toUpperCase() + c.slice(1)).join(' + ')}`}
         </span>
       </button>
       {lastFbxAnimInfo && (
@@ -524,6 +531,32 @@ export function ExportPanel() {
               </button>
             ))}
           </div>
+          <div className="grid grid-cols-5 gap-1">
+            {(['crouch', 'jab', 'cross', 'hook', 'hitHead', 'hitChest', 'knockback', 'getUp', 'slash'] as TestAnimationMode[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setTestAnimation(mode)}
+                className={`min-h-[24px] py-1 text-[9px] font-semibold rounded-lg border transition-all ${
+                  testAnimation === mode
+                    ? 'border-sky-400 bg-sky-950/50 text-sky-200'
+                    : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+          <select
+            value={EXTRA_KINEMIQ_MODES.includes(testAnimation) ? testAnimation : ''}
+            onChange={(e) => e.target.value && setTestAnimation(e.target.value as TestAnimationMode)}
+            className="min-h-[26px] bg-zinc-800 border border-zinc-700 rounded-lg px-2 text-[10px] text-zinc-200 focus:outline-none focus:border-sky-500"
+          >
+            <option value="">More clips (KinemIQ pack)&hellip;</option>
+            {EXTRA_KINEMIQ_MODES.map((mode) => (
+              <option key={mode} value={mode}>{mode}</option>
+            ))}
+          </select>
           <div className="grid grid-cols-2 gap-1.5 mt-0.5">
             <button
               type="button"
