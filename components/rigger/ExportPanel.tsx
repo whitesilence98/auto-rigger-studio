@@ -109,6 +109,7 @@ export function ExportPanel() {
     testAnimation === 'tpose' || testAnimation === 'photo' ? ['walk'] : [testAnimation],
   );
   const [fbxCategory, setFbxCategory] = useState<string>(ANIMATION_CATEGORIES[0]!.label);
+  const [clipNameOverrides, setClipNameOverrides] = useState<Partial<Record<FbxAnimationClipOption, string>>>({});
   const [busyAction, setBusyAction] = useState<'glb' | 'fbx-skel' | 'fbx-anim' | 'atlas-glb' | 'atlas-fbx' | 'static-glb' | null>(null);
   const [lastGlbSummary, setLastGlbSummary] = useState<string | null>(null);
   const [lastFbxSkelInfo, setLastFbxSkelInfo] = useState<string | null>(null);
@@ -239,6 +240,7 @@ export function ExportPanel() {
           target: exportTarget,
           includeAnimation: true,
           animationClips: animClips,
+          clipNameOverrides,
           download: true,
         });
         const mb = (res.byteLength / 1_048_576).toFixed(2);
@@ -433,6 +435,29 @@ export function ExportPanel() {
       <p className="text-[9px] text-zinc-500 -mt-0.5">
         {animClips.length} clip{animClips.length === 1 ? '' : 's'} selected &mdash; each becomes a separate take in the FBX.
       </p>
+      <div className="flex flex-col gap-1 max-h-28 overflow-y-auto pr-0.5">
+        {animClips.map((id) => {
+          const defaultLabel =
+            ANIMATION_CATEGORIES.flatMap((c) => c.items).find((i) => i.id === id)?.label ?? id;
+          return (
+            <div key={id} className="flex items-center gap-1.5">
+              <span className="text-[9px] text-zinc-400 w-24 truncate flex-shrink-0" title={defaultLabel}>
+                {defaultLabel}
+              </span>
+              <input
+                type="text"
+                value={clipNameOverrides[id] ?? ''}
+                onChange={(e) =>
+                  setClipNameOverrides((prev) => ({ ...prev, [id]: e.target.value }))
+                }
+                placeholder={defaultLabel.replace(/\s+/g, '_')}
+                aria-label={`Export clip name for ${defaultLabel}`}
+                className="flex-1 min-w-0 min-h-[22px] bg-zinc-900 border border-zinc-800 focus:border-purple-400 rounded px-1.5 py-0.5 text-[10px] font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+              />
+            </div>
+          );
+        })}
+      </div>
       <button
         type="button"
         disabled={busyAction !== null}

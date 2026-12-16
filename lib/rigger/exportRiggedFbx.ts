@@ -51,6 +51,8 @@ export interface RiggedFbxExportOptions {
   includeAnimation?: boolean;
   /** Which procedural test clip(s) to bake when `includeAnimation` is true. Default: ['walk']. */
   animationClips?: FbxAnimationClipOption[];
+  /** Optional custom FBX take names per clip id (sanitized before export). */
+  clipNameOverrides?: Partial<Record<FbxAnimationClipOption, string>>;
   /** Trigger browser download automatically. Default: true. */
   download?: boolean;
 }
@@ -78,8 +80,12 @@ const CLIP_LABEL_MAP: Record<string, string> = Object.fromEntries(
   ANIMATION_CATEGORIES.flatMap((cat) => cat.items.map((item) => [item.id, item.label])),
 );
 
-function getClipSpec(mode: FbxAnimationClipOption): ClipSpec {
-  const rawLabel = CLIP_LABEL_MAP[mode] ?? (mode.charAt(0).toUpperCase() + mode.slice(1));
+function getClipSpec(
+  mode: FbxAnimationClipOption,
+  clipNameOverrides?: Partial<Record<FbxAnimationClipOption, string>>,
+): ClipSpec {
+  const custom = clipNameOverrides?.[mode]?.trim();
+  const rawLabel = custom || CLIP_LABEL_MAP[mode] || (mode.charAt(0).toUpperCase() + mode.slice(1));
   return {
     mode,
     name: sanitizeFbxName(rawLabel, mode),
@@ -262,6 +268,7 @@ function unwrapDeg(prev: number, next: number): number {
 function bakeTakes(
   fitClone: FitResult,
   clips: FbxAnimationClipOption[],
+  clipNameOverrides?: Partial<Record<FbxAnimationClipOption, string>>,
 ): BakedTake[] {
   const modes: FbxAnimationClipOption[] = clips.length ? Array.from(new Set(clips)) : ['walk'];
 
@@ -275,7 +282,7 @@ function bakeTakes(
   const takes: BakedTake[] = [];
 
   for (const mode of modes) {
-    const baseSpec = getClipSpec(mode);
+    const baseSpec = getClipSpec(mode, clipNameOverrides);
     const durationSec = getGlbAnimationDuration(mode) ?? baseSpec.durationSec;
     const numSteps = Math.max(12, Math.round(durationSec * EXPORT_FPS));
     const frameTimes: number[] = [];
@@ -402,7 +409,7 @@ export function buildRiggedFbxString(
   const vrmBones = fitClone.built.bones;
   const numVrmBones = vrmBones.length;
 
-  const takes = doAnim ? bakeTakes(fitClone, animClips) : [];
+  const takes = doAnim ? bakeTakes(fitClone, animClips, options.clipNameOverrides) : [];
 
   // Convert local positions + baked translation tracks into target engine units (e.g. cm for UE5)
   if (scaleFactor !== 1) {
