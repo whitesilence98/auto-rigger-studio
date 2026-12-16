@@ -20,6 +20,7 @@ import {
   type OptionalLandmarkGroup,
   type RequiredLandmarkId,
 } from '@/lib/rigger/vrmSkeleton';
+import { areAllRequiredQuadrupedLandmarksSet, type QuadrupedLandmarkId } from '@/lib/rigger/quadrupedLandmarks';
 import type { FitResult } from '@/lib/rigger/templateFitter';
 import type { WeightTransferResult } from '@/lib/rigger/weightTransfer';
 import type { DiffusionResult } from '@/lib/rigger/heatDiffusion';
@@ -35,6 +36,10 @@ export type { PaintBrushMode };
 
 export type RigStage = 'idle' | 'mesh-loaded' | 'landmarks-ready' | 'rigging' | 'done' | 'error';
 export type UiPhase = 'rig' | 'preview' | 'export';
+/** Which bone layout/landmark set is active. Chosen once at mesh-load time. 'object' skips rigging entirely (props/furniture/vehicles \u2014 no skeleton needed). */
+export type RigTemplate = 'humanoid' | 'quadruped' | 'object';
+/** Landmark ID from either template — the `landmarks` map is shared and keyed loosely so switching templates needs no tagged-union refactor (ponytail: if a 3rd template ever lands, revisit as a real discriminated union). */
+export type AnyLandmarkId = LandmarkId | QuadrupedLandmarkId;
 export type LandmarkMode = 'auto' | 'manual';
 export type ActiveCameraView = 'front' | 'side' | 'back' | 'top' | 'free';
 export type { ExportTarget };
@@ -46,8 +51,8 @@ export type { ExportTarget };
  */
 const REQUIRED_LANDMARK_IDS: readonly RequiredLandmarkId[] = LANDMARK_IDS;
 
-/** Bilateral landmark pairs mirrored when `useSymmetry` is enabled. */
-export const MIRROR_PAIR: Partial<Record<LandmarkId, LandmarkId>> = {
+/** Bilateral landmark pairs mirrored when `useSymmetry` is enabled (both templates share this map — ID sets don't collide). */
+export const MIRROR_PAIR: Partial<Record<AnyLandmarkId, AnyLandmarkId>> = {
   leftShoulder:  'rightShoulder',
   rightShoulder: 'leftShoulder',
   leftElbow:     'rightElbow',
@@ -60,14 +65,61 @@ export const MIRROR_PAIR: Partial<Record<LandmarkId, LandmarkId>> = {
   rightKnee:     'leftKnee',
   leftAnkle:     'rightAnkle',
   rightAnkle:    'leftAnkle',
+  leftFrontPaw:    'rightFrontPaw',
+  rightFrontPaw:   'leftFrontPaw',
+  leftBackPaw:     'rightBackPaw',
+  rightBackPaw:    'leftBackPaw',
+  leftFrontElbow:  'rightFrontElbow',
+  rightFrontElbow: 'leftFrontElbow',
+  leftBackKnee:    'rightBackKnee',
+  rightBackKnee:   'leftBackKnee',
 };
 
-const CENTER_LANDMARKS: ReadonlySet<LandmarkId> = new Set([
+const CENTER_LANDMARKS: ReadonlySet<AnyLandmarkId> = new Set([
   'headTop',
   'chin',
   'neckBase',
   'groin',
+  'nose',
+  'withers',
+  'tailBase',
+  'tailTip',
+  'spineMid',
 ]);
+
+/** Humanoid check for `landmarks[id]`, or the quadruped one, picked by `rigTemplate`. 'object' needs no landmarks \u2014 always ready. */
+export function isRigTemplateReady(rigTemplate: RigTemplate, landmarks: Partial<Record<AnyLandmarkId, THREE.Vector3>>): boolean {
+  if (rigTemplate === 'object') return true;
+  return rigTemplate === 'quadruped'
+    ? areAllRequiredQuadrupedLandmarksSet(landmarks)
+    : areAllLandmarksSet(landmarks);
+}
+
+/**
+ * Cheap bounding-box heuristic to pre-select a rig template on mesh load:
+ * standing humans are taller than they are wide/long, quadrupeds are longer
+ * than they are tall, and anything outside plausible creature size/proportions
+ * (buildings, furniture, vehicles, tiny props) is flagged as a non-creature
+ * 'object' instead of forcing a guess between the other two. No ML, no new
+ * dependency -- just a starting guess the user can override with one click
+ * (crouching humans / birds / unusually-shaped creatures can still fool it).
+ */
+export function suggestRigTemplate(bbox: THREE.Box3): RigTemplate {
+  const size = bbox.getSize(new THREE.Vector3());
+  const horizontal = Math.max(size.x, size.z);
+  const maxDim = Math.max(size.x, size.y, size.z);
+  const minDim = Math.min(size.x, size.y, size.z);
+  if (horizontal < 1e-5 || minDim < 1e-5) return 'object';
+
+  // Outside plausible creature size range (e.g. a house, a building, a tiny prop).
+  if (maxDim > 5 || maxDim < 0.05) return 'object';
+
+  // Roughly cube/blob-shaped (no elongated body axis in any direction) --
+  // creatures are always noticeably longer in one axis than the others.
+  if (maxDim / minDim < 1.25) return 'object';
+
+  return size.y / horizontal > 1.15 ? 'humanoid' : 'quadruped';
+}
 
 // Re-export nextUnplacedLandmark for convenience while keeping check_rigger_landmarks.cjs intact.
 export { nextUnplacedLandmark };
@@ -80,7 +132,7 @@ export { nextUnplacedLandmark };
  * Returns `true` when all 8 required `LandmarkId`s are present and assigned a
  * `THREE.Vector3` in the given partial map.
  */
-export function areAllLandmarksSet(landmarks: Partial<LandmarkMap>): boolean {
+export function areAllLandmarksSet(landmarks: Partial<Record<LandmarkId, THREE.Vector3>>): boolean {
   return REQUIRED_LANDMARK_IDS.every(
     (id) => landmarks[id] instanceof THREE.Vector3,
   );
@@ -97,6 +149,10 @@ export interface SceneTreeNode {
   triangles: number;
   visible: boolean;
   children: SceneTreeNode[];
+  /** Mesh nodes only: first material's name, if any. */
+  materialName?: string;
+  /** Mesh nodes only: count of populated texture map slots on the first material. */
+  textureCount?: number;
 }
 
 function setSubtreeVisible(node: SceneTreeNode, visible: boolean): SceneTreeNode {
@@ -131,6 +187,14 @@ function collectMeshVisibilities(nodes: SceneTreeNode[], out: Array<{ id: string
 function subtreeContains(node: SceneTreeNode, id: string): boolean {
   if (node.id === id) return true;
   return node.children.some((c) => subtreeContains(c, id));
+}
+
+function renameNodeInTree(nodes: SceneTreeNode[], id: string, name: string): SceneTreeNode[] {
+  return nodes.map((n) => {
+    if (n.id === id) return { ...n, name };
+    if (n.children.length > 0) return { ...n, children: renameNodeInTree(n.children, id, name) };
+    return n;
+  });
 }
 
 function soloNodeInTree(nodes: SceneTreeNode[], id: string): SceneTreeNode[] {
@@ -181,12 +245,15 @@ export interface RiggerState {
   meshMaterial: THREE.Material | THREE.Material[] | null;
   meshBbox: THREE.Box3 | null;
   sceneTree: SceneTreeNode[];
+  selectedSceneNodeId: string | null;
+  /** Which bone layout/landmark set is active. Set once at mesh-load time. */
+  rigTemplate: RigTemplate;
 
   // ── Landmarks ───────────────────────────────────────────────────────────
-  landmarks: Partial<LandmarkMap>;
+  landmarks: Partial<Record<AnyLandmarkId, THREE.Vector3>>;
   enabledOptionalGroups: OptionalLandmarkGroup[];
   landmarkMode: LandmarkMode;
-  activeLandmark: LandmarkId | null;
+  activeLandmark: AnyLandmarkId | null;
   isDraggingLandmark: boolean;
   useSymmetry: boolean;
   landmarksConfirmed: boolean;
@@ -248,14 +315,17 @@ export interface RiggerState {
   setSceneTree: (nodes: SceneTreeNode[]) => void;
   toggleSceneNode: (id: string) => void;
   soloSceneNode: (id: string) => void;
+  renameSceneNode: (id: string, name: string) => void;
+  setSelectedSceneNode: (id: string | null) => void;
   setAllSceneNodesVisible: (visible: boolean) => void;
   clearMesh: () => void;
-  setLandmark: (id: LandmarkId, pos: THREE.Vector3) => void;
+  setRigTemplate: (t: RigTemplate) => void;
+  setLandmark: (id: AnyLandmarkId, pos: THREE.Vector3) => void;
   toggleOptionalGroup: (group: OptionalLandmarkGroup) => void;
   clearLandmarks: () => void;
   /** Remove exactly one marker (and its mirrored partner if symmetry is enabled). */
-  deleteLandmark: (id: LandmarkId) => void;
-  setActiveLandmark: (id: LandmarkId | null) => void;
+  deleteLandmark: (id: AnyLandmarkId) => void;
+  setActiveLandmark: (id: AnyLandmarkId | null) => void;
   setLandmarkMissFlash: (v: boolean) => void;
   setIsDraggingLandmark: (dragging: boolean) => void;
   setUseSymmetry: (use: boolean) => void;
@@ -322,8 +392,11 @@ type RiggerStateData = Omit<
   | 'setSceneTree'
   | 'toggleSceneNode'
   | 'soloSceneNode'
+  | 'renameSceneNode'
+  | 'setSelectedSceneNode'
   | 'setAllSceneNodesVisible'
   | 'clearMesh'
+  | 'setRigTemplate'
   | 'setLandmark'
   | 'toggleOptionalGroup'
   | 'clearLandmarks'
@@ -375,6 +448,8 @@ const DEFAULT_STATE: RiggerStateData = {
   meshMaterial: null,
   meshBbox: null,
   sceneTree: [],
+  selectedSceneNodeId: null,
+  rigTemplate: 'humanoid',
   // Landmarks
   landmarks: {},
   enabledOptionalGroups: [],
@@ -482,6 +557,13 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
       sceneTree: soloNodeInTree(s.sceneTree, id),
     })),
 
+  renameSceneNode: (id, name) =>
+    set((s) => ({
+      sceneTree: renameNodeInTree(s.sceneTree, id, name),
+    })),
+
+  setSelectedSceneNode: (id) => set({ selectedSceneNodeId: id }),
+
   setAllSceneNodesVisible: (visible) =>
     set((s) => ({
       sceneTree: s.sceneTree.map((n) => setSubtreeVisible(n, visible)),
@@ -495,11 +577,13 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
     });
   },
 
+  setRigTemplate: (t) => set({ rigTemplate: t }),
+
   // ── Landmarks ─────────────────────────────────────────────────────────────
 
   setLandmark: (id, pos) => {
     set((s) => {
-      const nextLandmarks: Partial<LandmarkMap> = { ...s.landmarks, [id]: pos };
+      const nextLandmarks: Partial<Record<AnyLandmarkId, THREE.Vector3>> = { ...s.landmarks, [id]: pos };
       if (s.useSymmetry) {
         if (CENTER_LANDMARKS.has(id)) {
           nextLandmarks[id] = new THREE.Vector3(0, pos.y, pos.z);
@@ -535,7 +619,7 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
           delete nextLandmarks[id];
         }
         const activeCleared =
-          s.activeLandmark && groupDef.landmarks.includes(s.activeLandmark)
+          s.activeLandmark && (groupDef.landmarks as readonly string[]).includes(s.activeLandmark)
             ? null
             : s.activeLandmark;
         return {
@@ -547,7 +631,7 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
 
       // Enabling: auto-seed initial positions from neighboring core landmarks if placed
       const nextGroups = [...s.enabledOptionalGroups, group];
-      const nextLandmarks: Partial<LandmarkMap> = { ...s.landmarks };
+      const nextLandmarks: Partial<Record<AnyLandmarkId, THREE.Vector3>> = { ...s.landmarks };
       const lm = s.landmarks;
 
       if (group === 'elbows') {
@@ -628,8 +712,8 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
 
   confirmLandmarks: () => {
     set((s) => ({
-      landmarksConfirmed: areAllLandmarksSet(s.landmarks),
-      stage: areAllLandmarksSet(s.landmarks) ? 'landmarks-ready' : s.stage,
+      landmarksConfirmed: isRigTemplateReady(s.rigTemplate, s.landmarks),
+      stage: isRigTemplateReady(s.rigTemplate, s.landmarks) ? 'landmarks-ready' : s.stage,
     }));
   },
 
@@ -666,7 +750,7 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
 
   backToRig: () => set((s) => ({
     uiPhase: 'rig',
-    stage: areAllLandmarksSet(s.landmarks) ? 'landmarks-ready' : s.meshUrl ? 'mesh-loaded' : 'idle',
+    stage: isRigTemplateReady(s.rigTemplate, s.landmarks) ? 'landmarks-ready' : s.meshUrl ? 'mesh-loaded' : 'idle',
     testAnimation: 'tpose' as TestAnimationMode,
     fitResult: null,
     rawWeights: null,
@@ -685,7 +769,7 @@ export const useRiggerStore = create<RiggerState>()((set) => ({
       if (s.stage !== 'error') return { error: null };
       return {
         error: null,
-        stage: s.fitResult ? 'done' : s.meshUrl ? (areAllLandmarksSet(s.landmarks) ? 'landmarks-ready' : 'mesh-loaded') : 'idle',
+        stage: s.fitResult ? 'done' : s.meshUrl ? (isRigTemplateReady(s.rigTemplate, s.landmarks) ? 'landmarks-ready' : 'mesh-loaded') : 'idle',
       };
     }
     return { error: e, stage: 'error' };

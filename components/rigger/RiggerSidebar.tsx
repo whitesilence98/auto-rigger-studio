@@ -2,7 +2,7 @@
 
 import * as THREE from 'three';
 import { useRef } from 'react';
-import { useRiggerStore, areAllLandmarksSet } from '@/lib/rigger/store';
+import { useRiggerStore, areAllLandmarksSet, isRigTemplateReady, type AnyLandmarkId } from '@/lib/rigger/store';
 import {
   LANDMARK_IDS,
   OPTIONAL_LANDMARK_GROUPS,
@@ -10,11 +10,13 @@ import {
   type LandmarkId,
   type LandmarkMap,
 } from '@/lib/rigger/vrmSkeleton';
-import { LANDMARK_META } from '@/components/rigger/LandmarkEditor';
+import { LANDMARK_META, getLandmarkMeta } from '@/components/rigger/LandmarkEditor';
 import { ExportPanel } from '@/components/rigger/ExportPanel';
 import { TargetEngineSelector } from '@/components/rigger/TargetEngineSelector';
 import { getEngineProfile } from '@/lib/rigger/engineProfiles';
 import { fitSkeletonToLandmarks, estimateLandmarksFromBounds, validateLandmarks } from '@/lib/rigger/templateFitter';
+import { fitQuadrupedSkeletonToLandmarks } from '@/lib/rigger/quadrupedFitter';
+import { QUADRUPED_LANDMARK_IDS, type QuadrupedLandmarkMap } from '@/lib/rigger/quadrupedLandmarks';
 import { transferWeightsAsync } from '@/lib/rigger/weightTransfer';
 import { diffuseWeightsAsync } from '@/lib/rigger/heatDiffusion';
 
@@ -30,6 +32,8 @@ export function RiggerSidebar() {
   const meshFile              = useRiggerStore((s) => s.meshFile);
   const meshGeometry          = useRiggerStore((s) => s.meshGeometry);
   const meshBbox              = useRiggerStore((s) => s.meshBbox);
+  const rigTemplate           = useRiggerStore((s) => s.rigTemplate);
+  const setRigTemplate        = useRiggerStore((s) => s.setRigTemplate);
   const landmarks             = useRiggerStore((s) => s.landmarks);
   const enabledOptionalGroups = useRiggerStore((s) => s.enabledOptionalGroups);
   const toggleOptionalGroup   = useRiggerStore((s) => s.toggleOptionalGroup);
@@ -72,22 +76,23 @@ export function RiggerSidebar() {
 
   const activeProfile = getEngineProfile(exportTarget);
 
-  const activeLandmarkIds = getActiveLandmarkIds(enabledOptionalGroups);
+  const activeLandmarkIds: readonly AnyLandmarkId[] = rigTemplate === 'quadruped' ? QUADRUPED_LANDMARK_IDS : getActiveLandmarkIds(enabledOptionalGroups);
   const placedActiveCount = activeLandmarkIds.filter((id) => Boolean(landmarks[id])).length;
   const totalActiveCount  = activeLandmarkIds.length;
-  const coreSet           = areAllLandmarksSet(landmarks);
-  const coreCount         = LANDMARK_IDS.filter((id) => Boolean(landmarks[id])).length;
-  const optionalIds       = activeLandmarkIds.filter((id) => !(LANDMARK_IDS as readonly string[]).includes(id));
+  const coreSet           = isRigTemplateReady(rigTemplate, landmarks);
+  const requiredIds: readonly AnyLandmarkId[] = rigTemplate === 'quadruped' ? QUADRUPED_LANDMARK_IDS : LANDMARK_IDS;
+  const coreCount         = requiredIds.filter((id) => Boolean(landmarks[id])).length;
+  const optionalIds       = activeLandmarkIds.filter((id) => !requiredIds.includes(id));
   const placedOptionalCount = optionalIds.filter((id) => Boolean(landmarks[id])).length;
 
-  const activeLandmarksMap: Partial<LandmarkMap> = {};
+  const activeLandmarksMap: Partial<Record<AnyLandmarkId, THREE.Vector3>> = {};
   for (const id of activeLandmarkIds) {
     const pos = landmarks[id];
     if (pos) activeLandmarksMap[id] = pos;
   }
 
-  /* `validateLandmarks` blocks rigging if L/R pairs are swapped or head < ankles. */
-  const landmarkWarnings = coreSet ? validateLandmarks(activeLandmarksMap as LandmarkMap) : [];
+  /* `validateLandmarks` blocks rigging if L/R pairs are swapped or head < ankles — humanoid-only check, quadruped has no equivalent in v1. */
+  const landmarkWarnings = coreSet && rigTemplate === 'humanoid' ? validateLandmarks(activeLandmarksMap as LandmarkMap) : [];
   const canRig = coreSet && landmarkWarnings.length === 0 && Boolean(meshGeometry);
 
   // ── File handlers ──────────────────────────────────────────────────────────
@@ -109,8 +114,9 @@ export function RiggerSidebar() {
     const files = Array.from(e.dataTransfer.files ?? []); if (files.length) handleFiles(files);
   };
 
-  // ── Auto-detect landmarks ──────────────────────────────────────────────────
+  // ── Auto-detect landmarks (humanoid-only in v1) ──────────────────────────────
   const handleAutoDetect = () => {
+    if (rigTemplate === 'quadruped') return;
     if (!meshBbox) { setError('Bounding box not ready — wait for model to appear in viewport.'); return; }
     const positionBuffer = meshGeometry?.getAttribute('position')?.array as Float32Array | undefined;
     const estimated = estimateLandmarksFromBounds({
@@ -130,8 +136,14 @@ export function RiggerSidebar() {
 
   // ── Phase 1 Rig pipeline (transitions into Phase 2 Preview) ────────────────
   const handleRig = async () => {
-    if (!areAllLandmarksSet(landmarks)) {
-      setError('All 8 core landmark points must be placed before rigging.');
+    if (rigTemplate === 'object') {
+      // No skeleton needed — skip straight to Export with the mesh as-is.
+      setStage('done');
+      setUiPhase('export');
+      return;
+    }
+    if (!isRigTemplateReady(rigTemplate, landmarks)) {
+      setError(rigTemplate === 'quadruped' ? 'All 8 required quadruped landmarks must be placed before rigging.' : 'All 8 core landmark points must be placed before rigging.');
       return;
     }
     if (!meshGeometry) {
@@ -144,19 +156,27 @@ export function RiggerSidebar() {
       setError(null);
 
       setProgress({ label: 'Fitting skeleton to landmarks…', value: 0.12 });
-      const fit = fitSkeletonToLandmarks(activeLandmarksMap as LandmarkMap, {
-        requiredOnly: requiredBonesOnly,
-        includeSecondaryBones,
-      });
+      const fit = rigTemplate === 'quadruped'
+        ? fitQuadrupedSkeletonToLandmarks(activeLandmarksMap as unknown as QuadrupedLandmarkMap, {
+            requiredOnly: requiredBonesOnly,
+          })
+        : fitSkeletonToLandmarks(activeLandmarksMap as LandmarkMap, {
+            requiredOnly: requiredBonesOnly,
+            includeSecondaryBones,
+          });
       setFitResult(fit);
 
-      setProgress({ label: weightMethod === 'geodesic-voxel' ? 'Voxelizing & solving geodesic weights…' : 'Transferring vertex weights…', value: 0.35 });
+      // Geodesic Voxel is the only weight method valid for quadruped (Euclidean's
+      // classifyVertexRegion assumes biped shoulder/hip proportions) — force it
+      // regardless of the stored `weightMethod`, not just default it.
+      const effectiveWeightMethod = rigTemplate === 'quadruped' ? 'geodesic-voxel' : weightMethod;
+      setProgress({ label: effectiveWeightMethod === 'geodesic-voxel' ? 'Voxelizing & solving geodesic weights…' : 'Transferring vertex weights…', value: 0.35 });
       const raw = await transferWeightsAsync(meshGeometry, fit, new THREE.Matrix4(), {
         bilateralStrength,
         visibilityGating,
-        weightMethod,
+        weightMethod: effectiveWeightMethod,
         voxelResolution,
-        onProgress: (p) => setProgress({ label: weightMethod === 'geodesic-voxel' ? 'Solving geodesic voxel weights…' : 'Transferring vertex weights…', value: 0.35 + p * 0.35 }),
+        onProgress: (p) => setProgress({ label: effectiveWeightMethod === 'geodesic-voxel' ? 'Solving geodesic voxel weights…' : 'Transferring vertex weights…', value: 0.35 + p * 0.35 }),
       });
       setRawWeights(raw);
 
@@ -170,7 +190,7 @@ export function RiggerSidebar() {
 
       setProgress(null);
       setStage('done');
-      setTestAnimation('idle');
+      setTestAnimation(rigTemplate === 'quadruped' ? 'tpose' : 'idle');
       setUiPhase('preview');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -259,15 +279,56 @@ export function RiggerSidebar() {
                 ) : (
                   <div className="flex flex-col items-center gap-1.5">
                     <span className="text-3xl text-zinc-500">📥</span>
-                    <div className="font-semibold text-zinc-300 text-xs">Drop Humanoid Mesh Here</div>
+                    <div className="font-semibold text-zinc-300 text-xs">Drop 3D Mesh Here</div>
                     <div className="text-[10px] text-zinc-500">GLB, GLTF, FBX, or OBJ (+ .mtl + textures)</div>
                   </div>
                 )}
               </div>
+
+              {/* Rig Template selector — shown once mesh is loaded, before landmark placement */}
+              {stage !== 'idle' && (
+                <div className="px-3 pb-3 pt-1 border-t border-zinc-800/70 flex flex-col gap-1.5">
+                  <span className="text-[10px] text-zinc-400">Rig Template</span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {([
+                      ['humanoid', '🧍 Humanoid'],
+                      ['quadruped', '🐾 Quadruped'],
+                      ['object', '🪨 Object'],
+                    ] as const).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        title={id === 'object' ? 'Not a creature — skip rigging, keep as a static prop' : undefined}
+                        onClick={() => {
+                          if (rigTemplate === id) return;
+                          setRigTemplate(id);
+                          clearLandmarks();
+                          if (id === 'quadruped') {
+                            setLandmarkMode('manual');
+                            setOption('weightMethod', 'geodesic-voxel');
+                          }
+                        }}
+                        className={`px-2 py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                          rigTemplate === id
+                            ? 'bg-sky-500/20 border-sky-500/60 text-sky-300'
+                            : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {rigTemplate === 'object' && (
+                    <p className="text-[10px] text-zinc-500 leading-snug">
+                      No skeleton — mesh exports as-is (geometry + material only).
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Place Markers */}
-            {stage !== 'idle' && (
+            {stage !== 'idle' && rigTemplate !== 'object' && (
               <div className="rounded-xl border border-sky-500/40 bg-sky-950/10 transition-all">
                 <div className="flex items-center gap-2 px-3 pt-3 pb-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
@@ -287,23 +348,29 @@ export function RiggerSidebar() {
                 </div>
 
                 <div className="px-3 pb-3 flex flex-col gap-2.5">
-                  {/* Mode toggle */}
-                  <div className="flex bg-zinc-900 rounded-lg p-0.5 text-[10px] border border-zinc-800">
-                    <button
-                      type="button"
-                      onClick={() => setLandmarkMode('auto')}
-                      className={`flex-1 min-h-[26px] py-1 rounded-md transition-colors font-medium ${landmarkMode === 'auto' ? 'bg-sky-500 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
-                    >
-                      ⚡ Auto-Detect
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLandmarkMode('manual')}
-                      className={`flex-1 min-h-[26px] py-1 rounded-md transition-colors font-medium ${landmarkMode === 'manual' ? 'bg-sky-500 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
-                    >
-                      🎯 Manual
-                    </button>
-                  </div>
+                  {/* Mode toggle — quadruped is manual-only in v1 (MediaPipe/bbox heuristics are human-only) */}
+                  {rigTemplate === 'humanoid' ? (
+                    <div className="flex bg-zinc-900 rounded-lg p-0.5 text-[10px] border border-zinc-800">
+                      <button
+                        type="button"
+                        onClick={() => setLandmarkMode('auto')}
+                        className={`flex-1 min-h-[26px] py-1 rounded-md transition-colors font-medium ${landmarkMode === 'auto' ? 'bg-sky-500 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+                      >
+                        ⚡ Auto-Detect
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLandmarkMode('manual')}
+                        className={`flex-1 min-h-[26px] py-1 rounded-md transition-colors font-medium ${landmarkMode === 'manual' ? 'bg-sky-500 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+                      >
+                        🎯 Manual
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-zinc-400 bg-zinc-900/60 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                      🐾 Place 8 quadruped markers manually (auto-detect is humanoid-only in v1).
+                    </div>
+                  )}
 
                   {/* Symmetry Toggle */}
                   <label className="min-h-[28px] flex items-center justify-between cursor-pointer bg-zinc-900/50 hover:bg-zinc-900 px-2.5 py-1.5 rounded-lg border border-zinc-800 transition-colors">
@@ -318,7 +385,7 @@ export function RiggerSidebar() {
                     />
                   </label>
 
-                  {landmarkMode === 'auto' ? (
+                  {landmarkMode === 'auto' && rigTemplate === 'humanoid' ? (
                     <div className="flex flex-col gap-2">
                       <p className="text-[10px] text-zinc-400 leading-relaxed">
                         Estimates {totalActiveCount} anatomical points (10 core
@@ -353,15 +420,15 @@ export function RiggerSidebar() {
                   {/* Landmark grid */}
                   <div className="grid grid-cols-2 gap-1">
                     {activeLandmarkIds.map((id) => {
-                      const isSet    = Boolean(landmarks[id]);
+                      const isSet    = Boolean(landmarks[id as LandmarkId]);
                       const isActive = activeLandmark === id;
-                      const meta     = LANDMARK_META[id];
-                      const isCore   = (LANDMARK_IDS as readonly string[]).includes(id);
+                      const meta     = getLandmarkMeta(rigTemplate, id as LandmarkId);
+                      const isCore   = (requiredIds as readonly string[]).includes(id);
                       return (
                         <button
                           key={id}
                           type="button"
-                          onClick={() => setActiveLandmark(isActive ? null : id)}
+                          onClick={() => setActiveLandmark(isActive ? null : (id as LandmarkId))}
                           title={`${meta.label}${isCore ? ' (Required core)' : ' (Optional precision)'}`}
                           className={`min-h-[28px] py-1 px-1.5 rounded-lg text-left text-[10px] flex items-center gap-1 border transition-all ${
                             isActive
@@ -382,12 +449,12 @@ export function RiggerSidebar() {
                               tabIndex={0}
                               aria-label={`Remove ${meta.label}`}
                               title={`Remove ${meta.label}`}
-                              onClick={(ev) => { ev.stopPropagation(); deleteLandmark(id); }}
+                              onClick={(ev) => { ev.stopPropagation(); deleteLandmark(id as LandmarkId); }}
                               onKeyDown={(ev) => {
                                 if (ev.key === 'Enter' || ev.key === ' ') {
                                   ev.preventDefault();
                                   ev.stopPropagation();
-                                  deleteLandmark(id);
+                                  deleteLandmark(id as LandmarkId);
                                 }
                               }}
                               className="ml-auto flex-shrink-0 min-w-[24px] min-h-[24px] flex items-center justify-center rounded text-[11px] text-zinc-400 hover:bg-red-950/60 hover:text-red-300"
@@ -421,7 +488,7 @@ export function RiggerSidebar() {
                     </div>
                   )}
 
-                  {landmarkMode === 'manual' && (
+                  {(landmarkMode === 'manual' || rigTemplate === 'quadruped') && (
                     <div className="flex gap-1.5 mt-0.5">
                       <button
                         type="button"
@@ -453,17 +520,21 @@ export function RiggerSidebar() {
 
                   {/* Progress dots */}
                   <div className="flex gap-1 mt-0.5">
-                    {activeLandmarkIds.map((id) => (
-                      <div
-                        key={id}
-                        title={LANDMARK_META[id].label}
-                        className="flex-1 h-1 rounded-full transition-all"
-                        style={{ background: landmarks[id] ? LANDMARK_META[id].color : '#3f3f46' }}
-                      />
-                    ))}
+                    {activeLandmarkIds.map((id) => {
+                      const meta = getLandmarkMeta(rigTemplate, id as LandmarkId);
+                      return (
+                        <div
+                          key={id}
+                          title={meta.label}
+                          className="flex-1 h-1 rounded-full transition-all"
+                          style={{ background: landmarks[id as LandmarkId] ? meta.color : '#3f3f46' }}
+                        />
+                      );
+                    })}
                   </div>
 
-                  {/* Modular "+ Add More Joints" toggles */}
+                  {/* Modular "+ Add More Joints" toggles (humanoid-only in v1) */}
+                  {rigTemplate === 'humanoid' && (
                   <div className="pt-1.5 border-t border-zinc-800/70">
                     <div className="text-[9.5px] font-medium uppercase tracking-wider text-zinc-500 mb-1.5">
                       Add More Joints
@@ -493,12 +564,13 @@ export function RiggerSidebar() {
                       })}
                     </div>
                   </div>
+                  )}
                 </div>
               </div>
             )}
 
             {/* Rig Options (no animation preview bar here — clean Phase 1) */}
-            {stage !== 'idle' && (
+            {stage !== 'idle' && rigTemplate !== 'object' && (
               <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 flex flex-col gap-2.5">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
                   3 · Rig Options
@@ -513,23 +585,31 @@ export function RiggerSidebar() {
                       {([
                         ['geodesic-voxel', 'Geodesic Voxel'],
                         ['euclidean', 'Euclidean'],
-                      ] as const).map(([id, label]) => (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => setOption('weightMethod', id)}
-                          className={`px-2 py-1 rounded-md text-[10px] font-medium border transition-colors ${
-                            weightMethod === id
-                              ? 'bg-sky-500/20 border-sky-500/60 text-sky-300'
-                              : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
+                      ] as const).map(([id, label]) => {
+                        const disabledForQuad = rigTemplate === 'quadruped' && id === 'euclidean';
+                        const selected = (rigTemplate === 'quadruped' ? 'geodesic-voxel' : weightMethod) === id;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            disabled={disabledForQuad}
+                            title={disabledForQuad ? 'Euclidean weight transfer is humanoid-only; quadruped uses Geodesic Voxel' : undefined}
+                            onClick={() => !disabledForQuad && setOption('weightMethod', id)}
+                            className={`px-2 py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                              disabledForQuad
+                                ? 'bg-zinc-900/40 border-zinc-800/60 text-zinc-600 cursor-not-allowed opacity-50'
+                                : selected
+                                ? 'bg-sky-500/20 border-sky-500/60 text-sky-300'
+                                : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
-                  {weightMethod === 'geodesic-voxel' && (
+                  {(rigTemplate === 'quadruped' || weightMethod === 'geodesic-voxel') && (
                     <div className="flex items-center justify-between">
                       <span className="text-[10px] text-zinc-300">Voxel Detail</span>
                       <div className="flex gap-1">
@@ -626,12 +706,14 @@ export function RiggerSidebar() {
                 : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
             }`}
           >
-            <span>{stage === 'rigging' ? '⚙️' : '▶'}</span>
+            <span>{stage === 'rigging' ? '⚙️' : rigTemplate === 'object' ? '➡️' : '▶'}</span>
             <span>
               {stage === 'rigging'
                 ? 'Auto-Rigging…'
+                : rigTemplate === 'object'
+                ? 'Continue (No Rig)'
                 : !coreSet
-                ? `Place ${LANDMARK_IDS.length - coreCount} Core Marker${LANDMARK_IDS.length - coreCount !== 1 ? 's' : ''}`
+                ? `Place ${requiredIds.length - coreCount} Core Marker${requiredIds.length - coreCount !== 1 ? 's' : ''}`
                 : landmarkWarnings.length > 0
                 ? 'Fix Landmark Warnings'
                 : !meshGeometry

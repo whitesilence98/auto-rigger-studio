@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { useState } from 'react';
 import { useRiggerStore } from '@/lib/rigger/store';
-import { exportRiggedGlb, exportSummary, type WeightSource } from '@/lib/rigger/exportRiggedGlb';
+import { exportRiggedGlb, exportStaticGlb, exportSummary, type WeightSource } from '@/lib/rigger/exportRiggedGlb';
 import { exportRiggedFbx, type FbxAnimationClipOption } from '@/lib/rigger/exportRiggedFbx';
 import { getEngineProfile } from '@/lib/rigger/engineProfiles';
 import { TargetEngineSelector } from '@/components/rigger/TargetEngineSelector';
@@ -84,6 +84,7 @@ async function withCleanExportAssets<T>(
 }
 
 export function ExportPanel() {
+  const rigTemplate = useRiggerStore((s) => s.rigTemplate);
   const meshGeometry = useRiggerStore((s) => s.meshGeometry);
   const meshMaterial = useRiggerStore((s) => s.meshMaterial);
   const fitResult = useRiggerStore((s) => s.fitResult);
@@ -107,11 +108,59 @@ export function ExportPanel() {
   const [animClip, setAnimClip] = useState<FbxAnimationClipOption>(() =>
     testAnimation === 'tpose' ? 'walk' : testAnimation,
   );
-  const [busyAction, setBusyAction] = useState<'glb' | 'fbx-skel' | 'fbx-anim' | 'atlas-glb' | 'atlas-fbx' | null>(null);
+  const [busyAction, setBusyAction] = useState<'glb' | 'fbx-skel' | 'fbx-anim' | 'atlas-glb' | 'atlas-fbx' | 'static-glb' | null>(null);
   const [lastGlbSummary, setLastGlbSummary] = useState<string | null>(null);
   const [lastFbxSkelInfo, setLastFbxSkelInfo] = useState<string | null>(null);
   const [lastFbxAnimInfo, setLastFbxAnimInfo] = useState<string | null>(null);
   const [lastAtlasInfo, setLastAtlasInfo] = useState<string | null>(null);
+
+  // 'object' skips the rig pipeline entirely \u2014 just export the mesh as-is.
+  if (rigTemplate === 'object') {
+    const safeObjName = characterName.trim() || 'Object';
+    const handleDownloadStaticGlb = async () => {
+      if (!meshGeometry) return;
+      setBusyAction('static-glb');
+      setError(null);
+      try {
+        const mat = meshMaterial ?? new THREE.MeshStandardMaterial({ color: 0xcccccc });
+        const buffer = await exportStaticGlb(meshGeometry, mat, { name: safeObjName, download: true });
+        setLastGlbSummary(`${safeObjName}.glb \u00b7 ${(buffer.byteLength / 1_048_576).toFixed(2)} MB (no skeleton)`);
+      } catch (err) {
+        setError(`GLB export failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setBusyAction(null);
+      }
+    };
+    return (
+      <div className="flex flex-col gap-3">
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3 flex flex-col gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">Ready to Export (Static Object)</span>
+          <p className="text-[10px] text-zinc-400 leading-snug">No skeleton or skin weights \u2014 exports the mesh geometry and material exactly as uploaded.</p>
+        </div>
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 flex flex-col gap-2">
+          <label className="text-[10px] text-zinc-400">Object Name</label>
+          <input
+            type="text"
+            value={characterName}
+            onChange={(e) => setCharacterName(e.target.value)}
+            placeholder="Object"
+            className="min-h-[30px] bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 text-xs focus:outline-none focus:border-sky-500"
+          />
+        </div>
+        <button
+          type="button"
+          disabled={busyAction !== null || !meshGeometry}
+          onClick={handleDownloadStaticGlb}
+          className="w-full min-h-[34px] py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+        >
+          <span>{busyAction === 'static-glb' ? '\u23f3 Packing GLB\u2026' : '\u2b07 Download GLB (no rig)'}</span>
+        </button>
+        {lastGlbSummary && (
+          <pre className="text-[10px] text-emerald-400/90 font-mono whitespace-pre-wrap leading-tight">{lastGlbSummary}</pre>
+        )}
+      </div>
+    );
+  }
 
   if (!fitResult || !weights || !meshGeometry) {
     return (

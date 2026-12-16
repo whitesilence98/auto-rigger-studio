@@ -5,11 +5,13 @@ import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls, GizmoHelper, GizmoViewport, Environment, Lightformer } from '@react-three/drei';
 import { GLTFLoader, OBJLoader, FBXLoader, MTLLoader, type MaterialCreator } from 'three-stdlib';
-import { useRiggerStore, type SceneTreeNode } from '@/lib/rigger/store';
+import { useRiggerStore, type SceneTreeNode, type AnyLandmarkId, suggestRigTemplate } from '@/lib/rigger/store';
+import { SceneOutliner } from '@/components/rigger/SceneOutliner';
 import { PhotoPosePanel, type VideoMediaState } from '@/components/rigger/PhotoPosePanel';
 import { getActiveLandmarkIds, nextUnplacedLandmark, type LandmarkId, type VrmBoneName } from '@/lib/rigger/vrmSkeleton';
+import { QUADRUPED_LANDMARK_IDS, nextUnplacedQuadrupedLandmark } from '@/lib/rigger/quadrupedLandmarks';
 import { SkeletonOverlay } from '@/components/rigger/SkeletonOverlay';
-import { LandmarkEditor, LANDMARK_META, type OrbitControlsLike } from '@/components/rigger/LandmarkEditor';
+import { LandmarkEditor, getLandmarkMeta, type OrbitControlsLike } from '@/components/rigger/LandmarkEditor';
 import {
   MagnifierCapture,
   MagnifierLoupeHud,
@@ -125,11 +127,37 @@ function DotMatrixFloor() {
 // Inner 3D Scene
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Cyan wireframe outline drawn over the Scene Outliner's selected mesh,
+ * matching its world transform. Rig phase only — raw scene meshes don't
+ * move once loaded, so reading the transform on select is enough. */
+function SceneOutlinerHighlight({
+  rawMeshesById,
+  nodeId,
+}: {
+  rawMeshesById: React.MutableRefObject<Map<string, THREE.Mesh>>;
+  nodeId: string;
+}) {
+  const mesh = rawMeshesById.current.get(nodeId);
+  if (!mesh) return null;
+  return (
+    <mesh
+      geometry={mesh.geometry}
+      position={mesh.getWorldPosition(new THREE.Vector3())}
+      quaternion={mesh.getWorldQuaternion(new THREE.Quaternion())}
+      scale={mesh.getWorldScale(new THREE.Vector3())}
+      renderOrder={999}
+    >
+      <meshBasicMaterial color="#38bdf8" wireframe depthTest={false} transparent opacity={0.9} />
+    </mesh>
+  );
+}
+
 interface SceneContentProps {
   cameraSnapRef: React.MutableRefObject<((preset: CameraViewPreset) => void) | null>;
+  zoomToNodeRef: React.MutableRefObject<((nodeId: string) => void) | null>;
   meshTransformRef: React.MutableRefObject<((axis: 'x' | 'y' | 'z', deg: number) => void) | null>;
   undoPaintRef: React.MutableRefObject<(() => void) | null>;
-  onDraggingChange: (id: LandmarkId | null, shiftHeld: boolean) => void;
+  onDraggingChange: (id: AnyLandmarkId | null, shiftHeld: boolean) => void;
   onLoupeChange: (state: LoupeState) => void;
   loupeRef: React.MutableRefObject<LoupeState>;
   canvas2dRef: React.RefObject<HTMLCanvasElement | null>;
@@ -142,7 +170,7 @@ interface SceneContentProps {
   onUnmatchedBlendshapesChange: (keys: string[]) => void;
 }
 
-function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggingChange, onLoupeChange, loupeRef, canvas2dRef, photoPose, videoPoseRef, videoFaceRef, photoFaceVersion, hasVideoMedia, photoPoseOptions, onUnmatchedBlendshapesChange }: SceneContentProps) {
+function SceneContent({ cameraSnapRef, zoomToNodeRef, meshTransformRef, undoPaintRef, onDraggingChange, onLoupeChange, loupeRef, canvas2dRef, photoPose, videoPoseRef, videoFaceRef, photoFaceVersion, hasVideoMedia, photoPoseOptions, onUnmatchedBlendshapesChange }: SceneContentProps) {
   const meshUrl         = useRiggerStore((s) => s.meshUrl);
   const meshFile        = useRiggerStore((s) => s.meshFile);
   const meshSideFileUrls = useRiggerStore((s) => s.meshSideFileUrls);
@@ -179,8 +207,11 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
   const setMeshBbox     = useRiggerStore((s) => s.setMeshBbox);
   const sceneTree       = useRiggerStore((s) => s.sceneTree);
   const setSceneTree    = useRiggerStore((s) => s.setSceneTree);
+  const selectedSceneNodeId = useRiggerStore((s) => s.selectedSceneNodeId);
   const setError        = useRiggerStore((s) => s.setError);
   const landmarks       = useRiggerStore((s) => s.landmarks);
+  const rigTemplate     = useRiggerStore((s) => s.rigTemplate);
+  const setRigTemplate  = useRiggerStore((s) => s.setRigTemplate);
   const setLandmarkMissFlash = useRiggerStore((s) => s.setLandmarkMissFlash);
 
   const { camera, gl, raycaster } = useThree();
@@ -237,6 +268,18 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
     cameraSnapRef.current = (preset) => snapCamera(preset);
     return () => { cameraSnapRef.current = null; };
   }, [cameraSnapRef, snapCamera]);
+
+  // ── Zoom-to-node (Scene Outliner 🔍 button): frame the camera on one mesh's bbox ──
+  useEffect(() => {
+    zoomToNodeRef.current = (nodeId) => {
+      const mesh = rawMeshesById.current.get(nodeId);
+      if (!mesh) return;
+      const box = new THREE.Box3().setFromObject(mesh);
+      if (box.isEmpty()) return;
+      snapCamera('fit', box);
+    };
+    return () => { zoomToNodeRef.current = null; };
+  }, [zoomToNodeRef, snapCamera]);
 
   useEffect(() => {
     meshTransformRef.current = (axis, deg) => {
@@ -466,6 +509,11 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
             ? Math.floor(asMesh.geometry.index.count / 3)
             : Math.floor(pos.count / 3);
           byId.set(asMesh.uuid, asMesh);
+          const mat = Array.isArray(asMesh.material) ? asMesh.material[0] : asMesh.material;
+          const textureCount = mat
+            ? (['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap'] as const)
+                .filter((slot) => Boolean((mat as unknown as Record<string, unknown>)[slot])).length
+            : 0;
           return {
             id: asMesh.uuid,
             name: asMesh.name?.trim() || `Mesh ${meshCounter}`,
@@ -473,6 +521,8 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
             triangles: triCount,
             visible: asMesh.visible,
             children: [],
+            materialName: mat?.name?.trim() || undefined,
+            textureCount,
           };
         }
 
@@ -514,6 +564,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
       setMeshGeometry(geom);
       setMeshMaterial(merged.material);
       setMeshBbox(bb);
+      setRigTemplate(suggestRigTemplate(bb));
       setLoadedObject(merged);
       snapCamera('front', bb);
     }
@@ -673,6 +724,23 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
 
   const paintActive = weightPaintMode && selectedWeightBone !== null && uiPhase === 'preview';
 
+  // Coalesce heatmap-overlay rebuilds to at most once per animation frame —
+  // `patchSkinBuffers` (actual skin deformation) still runs every paint event
+  // for responsiveness; only the full-mesh color recompute behind `touchWeights`
+  // (the expensive part: O(vertexCount) heatmap rebuild + GPU buffer reupload)
+  // gets batched, since painting can fire pointermove faster than render.
+  const touchWeightsRafRef = useRef<number | null>(null);
+  const touchWeightsThrottled = useCallback(() => {
+    if (touchWeightsRafRef.current !== null) return;
+    touchWeightsRafRef.current = requestAnimationFrame(() => {
+      touchWeightsRafRef.current = null;
+      touchWeights();
+    });
+  }, [touchWeights]);
+  useEffect(() => () => {
+    if (touchWeightsRafRef.current !== null) cancelAnimationFrame(touchWeightsRafRef.current);
+  }, []);
+
   const paintAtPoint = useCallback((point: THREE.Vector3) => {
     if (!weights || !vertexGrid || selectedWeightBone === null) return;
     const stroke: PaintStroke = {
@@ -686,8 +754,8 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
     };
     applyPaintAtPoint(weights, vertexGrid, point, stroke, paintAdjacency);
     patchSkinBuffers();
-    touchWeights();
-  }, [weights, vertexGrid, selectedWeightBone, mirrorBoneIndex, paintBrushMode, paintBrushRadius, paintBrushStrength, paintMirror, mirrorMidX, paintAdjacency, patchSkinBuffers, touchWeights]);
+    touchWeightsThrottled();
+  }, [weights, vertexGrid, selectedWeightBone, mirrorBoneIndex, paintBrushMode, paintBrushRadius, paintBrushStrength, paintMirror, mirrorMidX, paintAdjacency, patchSkinBuffers, touchWeightsThrottled]);
 
   const handlePaintPointerDown = (e: { stopPropagation: () => void; point: THREE.Vector3 }) => {
     if (!paintActive || !weights) return;
@@ -728,7 +796,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
      Esc → orbit → re-select, eight times. Instead we let the camera stay live
      and decide on pointer-up: a press that barely moved is a placement, a
      press that travelled is an orbit. */
-  const pressOrigin = useRef<{ x: number; y: number; id: LandmarkId } | null>(null);
+  const pressOrigin = useRef<{ x: number; y: number; id: AnyLandmarkId } | null>(null);
   const meshLoupeTimerRef = useRef<number | null>(null);
   const meshLoupeActiveRef = useRef(false);
   const CLICK_SLOP_PX = 5;
@@ -789,7 +857,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
 
     // Activate magnifier loupe if holding/touching the 3D model for >200ms
     clearMeshLoupe();
-    const meta = LANDMARK_META[activeLandmark];
+    const meta = getLandmarkMeta(rigTemplate, activeLandmark);
     const pt = e.point.clone();
     meshLoupeTimerRef.current = window.setTimeout(() => {
       meshLoupeTimerRef.current = null;
@@ -821,8 +889,9 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
     setLandmark(origin.id, point);
     // Advance straight to the next empty marker — Mixamo-style — instead of
     // dropping the user back to the sidebar after every single click.
-    const activeOrder = getActiveLandmarkIds(useRiggerStore.getState().enabledOptionalGroups);
-    const next = nextUnplacedLandmark(origin.id, { ...landmarks, [origin.id]: point }, activeOrder);
+    const next = rigTemplate === 'quadruped'
+      ? nextUnplacedQuadrupedLandmark(QUADRUPED_LANDMARK_IDS, { ...landmarks, [origin.id]: point })
+      : nextUnplacedLandmark(origin.id as LandmarkId, { ...landmarks, [origin.id]: point }, getActiveLandmarkIds(useRiggerStore.getState().enabledOptionalGroups));
     setActiveLandmark(next);
   };
 
@@ -918,7 +987,7 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
             setGhost(e.point.clone());
             if (meshLoupeActiveRef.current) {
               pendingPoint.current = e.point.clone();
-              const meta = LANDMARK_META[activeLandmark];
+              const meta = getLandmarkMeta(rigTemplate, activeLandmark);
               onLoupeChange({
                 active: true,
                 label: meta.label,
@@ -930,6 +999,10 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
             }
           }}
         />
+      )}
+
+      {uiPhase === 'rig' && selectedSceneNodeId && (
+        <SceneOutlinerHighlight rawMeshesById={rawMeshesById} nodeId={selectedSceneNodeId} />
       )}
 
       {/* Live-animated SkinnedMesh — shown when rig is done and either animating or painting weights */}
@@ -953,8 +1026,8 @@ function SceneContent({ cameraSnapRef, meshTransformRef, undoPaintRef, onDraggin
         </mesh>
       )}
 
-      {/* Draggable landmark handles & pills — ONLY shown in Phase 1 (Rig), hidden in Preview & Export */}
-      {uiPhase === 'rig' && stage !== 'idle' && (
+      {/* Draggable landmark handles & pills — ONLY shown in Phase 1 (Rig), hidden in Preview & Export, and n/a for 'object' (no landmarks) */}
+      {uiPhase === 'rig' && stage !== 'idle' && rigTemplate !== 'object' && (
         <LandmarkEditor
           targetMeshRef={primaryMeshRef}
           orbitControlsRef={orbitControlsRef}
@@ -1016,8 +1089,9 @@ export function RiggerCanvas() {
   const activeLandmark     = useRiggerStore((s) => s.activeLandmark);
   const setActiveLandmark  = useRiggerStore((s) => s.setActiveLandmark);
   const landmarks             = useRiggerStore((s) => s.landmarks);
+  const rigTemplate           = useRiggerStore((s) => s.rigTemplate);
   const enabledOptionalGroups = useRiggerStore((s) => s.enabledOptionalGroups);
-  const activeIds             = getActiveLandmarkIds(enabledOptionalGroups);
+  const activeIds: readonly AnyLandmarkId[] = rigTemplate === 'quadruped' ? QUADRUPED_LANDMARK_IDS : getActiveLandmarkIds(enabledOptionalGroups);
   const placedInPreset     = activeIds.filter((id) => Boolean(landmarks[id])).length;
   const totalInPreset      = activeIds.length;
   const missFlash          = useRiggerStore((s) => s.landmarkMissFlash);
@@ -1026,6 +1100,7 @@ export function RiggerCanvas() {
   const containerRef     = useRef<HTMLDivElement | null>(null);
   const canvas2dRef      = useRef<HTMLCanvasElement | null>(null);
   const cameraSnapRef    = useRef<((preset: CameraViewPreset) => void) | null>(null);
+  const zoomToNodeRef    = useRef<((nodeId: string) => void) | null>(null);
   const meshTransformRef = useRef<((axis: 'x' | 'y' | 'z', deg: number) => void) | null>(null);
   const undoPaintRef     = useRef<(() => void) | null>(null);
   const [photoPose, setPhotoPose] = useState<ExtractedVrmPose | null>(null);
@@ -1037,7 +1112,7 @@ export function RiggerCanvas() {
   const [photoPoseOptions, setPhotoPoseOptions] = useState<PoseSolveOptions>({ mirrorX: false, useDepth: true, smooth: true, backView: false });
   const [photoPoseLoading, setPhotoPoseLoading] = useState(false);
   const [photoPoseError, setPhotoPoseError] = useState<string | null>(null);
-  const [dragInfo, setDragInfo] = useState<{ id: LandmarkId; shiftHeld: boolean } | null>(null);
+  const [dragInfo, setDragInfo] = useState<{ id: AnyLandmarkId; shiftHeld: boolean } | null>(null);
   const initialLoupe: LoupeState = {
     active: false,
     label: '',
@@ -1056,7 +1131,7 @@ export function RiggerCanvas() {
     updateLoupeHudDom(loupeDomRef.current, effective, containerRef.current);
   }, []);
 
-  const handleDraggingChange = useCallback((id: LandmarkId | null, shiftHeld: boolean) => {
+  const handleDraggingChange = useCallback((id: AnyLandmarkId | null, shiftHeld: boolean) => {
     setDragInfo(id ? { id, shiftHeld } : null);
   }, []);
 
@@ -1146,9 +1221,10 @@ export function RiggerCanvas() {
       className="relative w-full h-full bg-[#0B0D10] select-none"
       style={{ cursor: uiPhase === 'rig' && dragInfo ? 'grabbing' : uiPhase === 'rig' && activeLandmark ? 'crosshair' : 'default' }}
     >
-      <Canvas key="canvas-pdb" camera={{ position: [0, 1.2, 2.5], fov: 40 }} gl={{ antialias: true, alpha: false, preserveDrawingBuffer: true }} className="w-full h-full">
+      <Canvas key="canvas-pdb" dpr={[1, 2]} camera={{ position: [0, 1.2, 2.5], fov: 40 }} gl={{ antialias: true, alpha: false, preserveDrawingBuffer: true }} className="w-full h-full">
         <SceneContent
           cameraSnapRef={cameraSnapRef}
+          zoomToNodeRef={zoomToNodeRef}
           meshTransformRef={meshTransformRef}
           undoPaintRef={undoPaintRef}
           onDraggingChange={handleDraggingChange}
@@ -1173,6 +1249,7 @@ export function RiggerCanvas() {
 
       {/* Right-side floating stack: Photo Pose Controller */}
       <div className="absolute top-14 right-3 z-20 flex flex-col items-end gap-2 pointer-events-none">
+        <SceneOutliner onZoomToNode={(id) => zoomToNodeRef.current?.(id)} />
         <PhotoPosePanel
           photoPose={photoPose}
           videoMedia={videoMedia}
@@ -1343,7 +1420,7 @@ export function RiggerCanvas() {
           <div className="pointer-events-auto bg-zinc-900/95 border border-zinc-700/80 backdrop-blur-md rounded-2xl shadow-2xl px-3 py-2 flex flex-wrap items-center justify-center gap-2">
             {/* Test animation bar */}
             <div className="flex items-center gap-1 bg-zinc-950/70 p-1 rounded-xl border border-zinc-800">
-              {(['tpose', 'idle', 'walk', 'run', 'greeting', 'jump', 'wave', 'clap'] as TestAnimationMode[]).map((mode) => (
+              {(rigTemplate === 'quadruped' ? (['tpose'] as const) : (['tpose', 'idle', 'walk', 'run', 'greeting', 'jump', 'wave', 'clap'] as const)).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -1417,10 +1494,10 @@ export function RiggerCanvas() {
           <div className="bg-zinc-900/95 border border-zinc-700 text-zinc-100 text-xs font-medium px-4 py-2 rounded-full backdrop-blur-sm shadow-xl flex items-center gap-2">
             <span
               className="w-2.5 h-2.5 rounded-full inline-block"
-              style={{ background: LANDMARK_META[dragInfo.id].color }}
+              style={{ background: getLandmarkMeta(rigTemplate, dragInfo.id).color }}
             />
             <span>
-              <strong className="text-white">{LANDMARK_META[dragInfo.id].label}</strong>
+              <strong className="text-white">{getLandmarkMeta(rigTemplate, dragInfo.id).label}</strong>
             </span>
             <span className="text-zinc-500">·</span>
             <span className={`text-[10px] ${useSymmetry ? 'text-sky-400' : 'text-zinc-400'}`}>
@@ -1443,7 +1520,7 @@ export function RiggerCanvas() {
               <span className="text-amber-300 font-bold">Missed the mesh — click on the body</span>
             ) : (
               <>
-                Click on mesh to place <span className="text-white font-bold ml-1">{LANDMARK_META[activeLandmark]?.label || activeLandmark}</span>
+                Click on mesh to place <span className="text-white font-bold ml-1">{activeLandmark ? (getLandmarkMeta(rigTemplate, activeLandmark)?.label || activeLandmark) : ''}</span>
                 <span className="text-sky-400 ml-1 font-normal text-[10px]">· orbit to rotate · Esc to cancel</span>
               </>
             )}

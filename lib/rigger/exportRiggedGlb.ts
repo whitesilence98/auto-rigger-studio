@@ -402,6 +402,33 @@ function triggerDownload(glb: ArrayBuffer, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 5_000);
 }
 
+/**
+ * Exports a plain (unrigged) mesh as GLB \u2014 for props/objects that don't need
+ * a skeleton at all. No bones, no skin weights; just geometry + material.
+ */
+export async function exportStaticGlb(
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material | THREE.Material[],
+  options: { name?: string; download?: boolean; maxTextureSize?: number } = {},
+): Promise<ArrayBuffer> {
+  const rawName = (options.name ?? 'Object').trim();
+  const name = rawName.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'Object';
+  const doDownload = options.download ?? true;
+
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.name = name;
+
+  const exporter = new GLTFExporter();
+  const glb = await exporter.parseAsync(mesh, {
+    binary: true,
+    onlyVisible: true,
+    maxTextureSize: options.maxTextureSize ?? 4096,
+  }) as ArrayBuffer;
+
+  if (doDownload) triggerDownload(glb, `${name}.glb`);
+  return glb;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 5. Main export function
 // ─────────────────────────────────────────────────────────────────────────────

@@ -31,9 +31,13 @@ interface TreeRowProps {
   locked: boolean;
   canSolo: boolean;
   collapsedIds: Set<string>;
+  selectedId: string | null;
   onToggleExpand: (id: string) => void;
   onToggleVisible: (id: string) => void;
   onSolo: (id: string) => void;
+  onSelect: (id: string) => void;
+  onZoom: (id: string) => void;
+  onRename: (id: string, name: string) => void;
 }
 
 function TreeRow({
@@ -42,18 +46,34 @@ function TreeRow({
   locked,
   canSolo,
   collapsedIds,
+  selectedId,
   onToggleExpand,
   onToggleVisible,
   onSolo,
+  onSelect,
+  onZoom,
+  onRename,
 }: TreeRowProps) {
   const hasChildren = node.children.length > 0;
   const isCollapsed = collapsedIds.has(node.id);
+  const isSelected = selectedId === node.id;
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState(node.name);
+
+  const commitRename = () => {
+    setEditing(false);
+    const trimmed = draftName.trim();
+    if (trimmed && trimmed !== node.name) onRename(node.id, trimmed);
+    else setDraftName(node.name);
+  };
 
   return (
     <>
       <div
         className={`group flex items-center gap-1 pr-2 py-1 text-[11px] transition-colors ${
-          node.visible
+          isSelected
+            ? 'bg-sky-500/15'
+            : node.visible
             ? 'text-zinc-200 hover:bg-zinc-800/70'
             : 'text-zinc-500 bg-zinc-950/30 hover:bg-zinc-900/60'
         }`}
@@ -79,27 +99,64 @@ function TreeRow({
             node.visible
               ? node.kind === 'group'
                 ? 'text-amber-400'
-                : 'text-sky-400'
+                : isSelected ? 'text-sky-300' : 'text-sky-400'
               : 'text-zinc-600'
           }`}
         >
           {node.kind === 'group' ? '◈' : '◆'}
         </span>
 
-        {/* Node name */}
-        <span
-          className={`truncate flex-1 font-medium ${
-            node.visible ? '' : 'line-through decoration-zinc-600'
-          }`}
-          title={node.name}
-        >
-          {node.name}
-        </span>
+        {/* Node name (click = select+highlight, double-click = rename) */}
+        <div className="flex-1 min-w-0">
+          {editing ? (
+            <input
+              autoFocus
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              onBlur={commitRename}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitRename();
+                else if (e.key === 'Escape') { setDraftName(node.name); setEditing(false); }
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full bg-zinc-900 border border-sky-500/60 rounded px-1 text-[11px] text-zinc-100 outline-none"
+            />
+          ) : (
+            <span
+              className={`block truncate font-medium cursor-pointer ${
+                node.visible ? '' : 'line-through decoration-zinc-600'
+              }`}
+              title={node.name}
+              onClick={() => node.kind === 'mesh' && onSelect(node.id)}
+              onDoubleClick={() => { setDraftName(node.name); setEditing(true); }}
+            >
+              {node.name}
+            </span>
+          )}
+          {node.kind === 'mesh' && (node.materialName || node.textureCount !== undefined) && !editing && (
+            <span className="block truncate text-[9px] text-zinc-500">
+              {node.materialName || 'unnamed material'}
+              {node.textureCount ? ` · ${node.textureCount} tex` : ''}
+            </span>
+          )}
+        </div>
 
         {/* Triangle count */}
         <span className="text-[9px] font-mono text-zinc-500 shrink-0">
           {formatTris(node.triangles)}
         </span>
+
+        {/* Zoom-to-node */}
+        {node.kind === 'mesh' && (
+          <button
+            type="button"
+            onClick={() => onZoom(node.id)}
+            title={`Frame camera on ${node.name}`}
+            className="opacity-0 group-hover:opacity-100 rounded px-1 py-0.5 text-[9px] text-zinc-400 hover:text-sky-300 hover:bg-sky-500/15 transition-all shrink-0"
+          >
+            🔍
+          </button>
+        )}
 
         {/* Solo button */}
         {canSolo && !locked && (
@@ -147,19 +204,26 @@ function TreeRow({
             locked={locked}
             canSolo={canSolo}
             collapsedIds={collapsedIds}
+            selectedId={selectedId}
             onToggleExpand={onToggleExpand}
             onToggleVisible={onToggleVisible}
             onSolo={onSolo}
+            onSelect={onSelect}
+            onZoom={onZoom}
+            onRename={onRename}
           />
         ))}
     </>
   );
 }
 
-export function SceneOutliner() {
+export function SceneOutliner({ onZoomToNode }: { onZoomToNode: (id: string) => void }) {
   const sceneTree               = useRiggerStore((s) => s.sceneTree);
   const toggleSceneNode         = useRiggerStore((s) => s.toggleSceneNode);
   const soloSceneNode           = useRiggerStore((s) => s.soloSceneNode);
+  const renameSceneNode         = useRiggerStore((s) => s.renameSceneNode);
+  const selectedSceneNodeId     = useRiggerStore((s) => s.selectedSceneNodeId);
+  const setSelectedSceneNode    = useRiggerStore((s) => s.setSelectedSceneNode);
   const setAllSceneNodesVisible = useRiggerStore((s) => s.setAllSceneNodesVisible);
   const stage                   = useRiggerStore((s) => s.stage);
 
@@ -168,7 +232,8 @@ export function SceneOutliner() {
 
   const { total, visible } = useMemo(() => countMeshes(sceneTree), [sceneTree]);
 
-  if (stage === 'idle' || sceneTree.length === 0) return null;
+  const uiPhase = useRiggerStore((s) => s.uiPhase);
+  if (stage === 'idle' || sceneTree.length === 0 || uiPhase === 'preview') return null;
 
   const hiddenCount = total - visible;
   const locked = stage === 'rigging' || stage === 'done';
@@ -244,9 +309,13 @@ export function SceneOutliner() {
             locked={locked}
             canSolo={total > 1}
             collapsedIds={collapsedIds}
+            selectedId={selectedSceneNodeId}
             onToggleExpand={toggleExpand}
             onToggleVisible={toggleSceneNode}
             onSolo={soloSceneNode}
+            onSelect={(id) => setSelectedSceneNode(selectedSceneNodeId === id ? null : id)}
+            onZoom={onZoomToNode}
+            onRename={renameSceneNode}
           />
         ))}
       </div>

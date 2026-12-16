@@ -4,11 +4,19 @@ import * as THREE from 'three';
 import { memo, useMemo, useRef, useState, useCallback, useEffect } from 'react';
 import { Html, Line } from '@react-three/drei';
 import { useThree, useFrame, type ThreeEvent } from '@react-three/fiber';
-import { useRiggerStore, MIRROR_PAIR } from '@/lib/rigger/store';
+import { useRiggerStore, MIRROR_PAIR, type AnyLandmarkId, type RigTemplate } from '@/lib/rigger/store';
 import { fitSkeletonToLandmarks } from '@/lib/rigger/templateFitter';
+import { fitQuadrupedSkeletonToLandmarks } from '@/lib/rigger/quadrupedFitter';
 import { SkeletonOverlay } from '@/components/rigger/SkeletonOverlay';
 import type { LandmarkId, LandmarkMap } from '@/lib/rigger/vrmSkeleton';
 import { getActiveLandmarkIds } from '@/lib/rigger/vrmSkeleton';
+import {
+  QUADRUPED_LANDMARK_IDS,
+  QUADRUPED_LANDMARK_META,
+  areAllRequiredQuadrupedLandmarksSet,
+  type QuadrupedLandmarkId,
+  type QuadrupedLandmarkMap,
+} from '@/lib/rigger/quadrupedLandmarks';
 import type { LoupeState } from '@/components/rigger/MagnifierLoupe';
 import { raycastVolumeCenter } from '@/lib/rigger/raycastVolume';
 
@@ -44,6 +52,13 @@ export const LANDMARK_META: Record<LandmarkId, { label: string; emoji: string; c
 
 export { MIRROR_PAIR };
 
+/** Picks the right metadata table for whichever template is active (ID sets never collide except `headTop`, which differs per template — hence a real branch, not a merged map). */
+export function getLandmarkMeta(rigTemplate: RigTemplate, id: AnyLandmarkId): { label: string; emoji: string; color: string } {
+  return rigTemplate === 'quadruped'
+    ? QUADRUPED_LANDMARK_META[id as QuadrupedLandmarkId]
+    : LANDMARK_META[id as LandmarkId];
+}
+
 const REGION_COLORS: Record<string, string> = {
   spine: '#38bdf8', head: '#e838f5',
   leftArm: '#22c55e', rightArm: '#f97316',
@@ -60,11 +75,13 @@ function regionColor(boneName: string): string {
 // ── Live skeleton preview (computed from current landmarks) ──────────────────
 
 function LiveSkeletonPreview({
+  rigTemplate,
   landmarks,
   includeSecondaryBones,
   requiredBonesOnly,
 }: {
-  landmarks: Partial<LandmarkMap>;
+  rigTemplate: RigTemplate;
+  landmarks: Partial<Record<AnyLandmarkId, THREE.Vector3>>;
   includeSecondaryBones: boolean;
   requiredBonesOnly: boolean;
 }) {
@@ -73,6 +90,13 @@ function LiveSkeletonPreview({
   const preview = useMemo(() => {
     if (count < 2) return null;
     try {
+      if (rigTemplate === 'quadruped') {
+        // Quadruped has no auto-fill-missing-landmark preview (8 required markers
+        // are structurally simple enough that a partial preview isn't worth the
+        // guesswork the humanoid branch below does for its 16-point preset).
+        if (!areAllRequiredQuadrupedLandmarksSet(landmarks)) return null;
+        return fitQuadrupedSkeletonToLandmarks(landmarks as QuadrupedLandmarkMap, { requiredOnly: true });
+      }
       const full = { ...landmarks } as LandmarkMap;
       const refY = landmarks.leftAnkle?.y ?? landmarks.rightAnkle?.y ?? 0;
       let refH =
@@ -126,7 +150,7 @@ function LiveSkeletonPreview({
     } catch {
       return null;
     }
-  }, [landmarks, count, includeSecondaryBones, requiredBonesOnly]);
+  }, [landmarks, count, includeSecondaryBones, requiredBonesOnly, rigTemplate]);
 
   if (!preview) return null;
 
@@ -154,20 +178,22 @@ const _camRight = new THREE.Vector3();
 const _camUp = new THREE.Vector3();
 
 interface HandleProps {
-  id: LandmarkId;
+  id: AnyLandmarkId;
+  rigTemplate: RigTemplate;
   position: THREE.Vector3;
   callout: CalloutLayout;
   targetMeshRef: React.RefObject<THREE.Mesh | null>;
   orbitControlsRef: React.RefObject<OrbitControlsLike | null>;
-  peekMapRef: React.RefObject<Map<LandmarkId, PeekState>>;
+  peekMapRef: React.RefObject<Map<AnyLandmarkId, PeekState>>;
   isActive: boolean;
   isDraggingThis: boolean;
-  onDragStateChange: (id: LandmarkId | null, shiftHeld?: boolean) => void;
+  onDragStateChange: (id: AnyLandmarkId | null, shiftHeld?: boolean) => void;
   onLoupeChange?: (state: LoupeState) => void;
 }
 
 const LandmarkHandle = memo(function LandmarkHandle({
   id,
+  rigTemplate,
   position,
   callout,
   targetMeshRef,
@@ -197,7 +223,7 @@ const LandmarkHandle = memo(function LandmarkHandle({
   // Keep latest position ref current so window drag listener reads fresh anchor
   latestPosRef.current.copy(position);
 
-  const { color, label } = LANDMARK_META[id];
+  const { color, label } = getLandmarkMeta(rigTemplate, id);
   const emphasized = isActive || hovered || isDraggingThis;
 
   // Screen-consistent billboard orientation, size scaling, and far-side peek offset
@@ -553,7 +579,7 @@ interface LandmarkEditorProps {
   targetMeshRef: React.RefObject<THREE.Mesh | null>;
   orbitControlsRef: React.RefObject<OrbitControlsLike | null>;
   showLivePreview: boolean;
-  onDraggingChange?: (draggingId: LandmarkId | null, shiftHeld: boolean) => void;
+  onDraggingChange?: (draggingId: AnyLandmarkId | null, shiftHeld: boolean) => void;
   onLoupeChange?: (state: LoupeState) => void;
 }
 
@@ -564,6 +590,7 @@ export function LandmarkEditor({
   onDraggingChange,
   onLoupeChange,
 }: LandmarkEditorProps) {
+  const rigTemplate           = useRiggerStore((s) => s.rigTemplate);
   const landmarks             = useRiggerStore((s) => s.landmarks);
   const enabledOptionalGroups = useRiggerStore((s) => s.enabledOptionalGroups);
   const activeLandmark        = useRiggerStore((s) => s.activeLandmark);
@@ -572,25 +599,25 @@ export function LandmarkEditor({
   const includeSecondaryBones = useRiggerStore((s) => s.includeSecondaryBones);
   const requiredBonesOnly     = useRiggerStore((s) => s.requiredBonesOnly);
 
-  const [draggingId, setDraggingId] = useState<LandmarkId | null>(null);
-  const peekMapRef = useRef<Map<LandmarkId, PeekState>>(new Map());
+  const [draggingId, setDraggingId] = useState<AnyLandmarkId | null>(null);
+  const peekMapRef = useRef<Map<AnyLandmarkId, PeekState>>(new Map());
   const { camera, size } = useThree();
 
   const handleDragStateChange = useCallback(
-    (id: LandmarkId | null, shiftHeld = false) => {
+    (id: AnyLandmarkId | null, shiftHeld = false) => {
       setDraggingId(id);
       onDraggingChange?.(id, shiftHeld);
     },
     [onDraggingChange],
   );
 
-  const visibleLandmarkIds = useMemo(
-    () => getActiveLandmarkIds(enabledOptionalGroups),
-    [enabledOptionalGroups],
+  const visibleLandmarkIds: readonly AnyLandmarkId[] = useMemo(
+    () => (rigTemplate === 'quadruped' ? QUADRUPED_LANDMARK_IDS : getActiveLandmarkIds(enabledOptionalGroups)),
+    [rigTemplate, enabledOptionalGroups],
   );
 
   const visibleLandmarks = useMemo(() => {
-    const subset: Partial<LandmarkMap> = {};
+    const subset: Partial<Record<AnyLandmarkId, THREE.Vector3>> = {};
     for (const id of visibleLandmarkIds) {
       const pos = landmarks[id];
       if (pos) subset[id] = pos;
@@ -607,7 +634,7 @@ export function LandmarkEditor({
 
   // Compute clean left/right callout columns with anti-overlap Y spacing & elbow leader lines
   const calloutMap = useMemo(() => {
-    const map = new Map<LandmarkId, CalloutLayout>();
+    const map = new Map<AnyLandmarkId, CalloutLayout>();
     const halfWidth = meshBbox
       ? Math.max(0.32, (meshBbox.max.x - meshBbox.min.x) * 0.5)
       : 0.42;
@@ -617,8 +644,8 @@ export function LandmarkEditor({
     const columnOffset = Math.max(halfWidth + 0.22, 0.58);
     const minGap = height * 0.062;
 
-    const leftIds: Array<{ id: LandmarkId; pos: THREE.Vector3 }> = [];
-    const rightIds: Array<{ id: LandmarkId; pos: THREE.Vector3 }> = [];
+    const leftIds: Array<{ id: AnyLandmarkId; pos: THREE.Vector3 }> = [];
+    const rightIds: Array<{ id: AnyLandmarkId; pos: THREE.Vector3 }> = [];
 
     for (const id of visibleLandmarkIds) {
       const pos = visibleLandmarks[id];
@@ -635,7 +662,7 @@ export function LandmarkEditor({
     }
 
     const layoutColumn = (
-      items: Array<{ id: LandmarkId; pos: THREE.Vector3 }>,
+      items: Array<{ id: AnyLandmarkId; pos: THREE.Vector3 }>,
       side: 'left' | 'right',
     ) => {
       // Sort top-to-bottom by Y
@@ -726,7 +753,7 @@ export function LandmarkEditor({
     const a = visibleLandmarks[draggingId];
     const b = visibleLandmarks[partnerId];
     if (!a || !b) return null;
-    return { a, b, color: LANDMARK_META[draggingId].color };
+    return { a, b, color: getLandmarkMeta(rigTemplate, draggingId).color };
   }, [draggingId, visibleLandmarks, useSymmetry]);
 
   return (
@@ -734,6 +761,7 @@ export function LandmarkEditor({
       {/* Live skeleton preview — updates as landmarks are placed/dragged */}
       {showLivePreview && Object.keys(visibleLandmarks).length >= 2 && (
         <LiveSkeletonPreview
+          rigTemplate={rigTemplate}
           landmarks={visibleLandmarks}
           includeSecondaryBones={includeSecondaryBones}
           requiredBonesOnly={requiredBonesOnly}
@@ -752,6 +780,7 @@ export function LandmarkEditor({
           <LandmarkHandle
             key={id}
             id={id}
+            rigTemplate={rigTemplate}
             position={pos}
             callout={callout}
             targetMeshRef={targetMeshRef}
