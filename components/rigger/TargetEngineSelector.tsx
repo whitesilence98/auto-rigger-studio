@@ -47,9 +47,9 @@ export function TargetEngineSelector({ variant = 'compact' }: TargetEngineSelect
       <div
         role="radiogroup"
         aria-label="Target Game Engine"
-        className="grid grid-cols-2 gap-1 bg-zinc-900 rounded-lg p-0.5 border border-zinc-800"
+        className="grid grid-cols-3 gap-1 bg-zinc-900 rounded-lg p-0.5 border border-zinc-800"
       >
-        {EXPORT_TARGETS.map((id) => {
+        {EXPORT_TARGETS.filter((id) => ENGINE_PROFILES[id].supported).map((id) => {
           const profile = ENGINE_PROFILES[id];
           const selected = exportTarget === id;
           return (
@@ -60,20 +60,13 @@ export function TargetEngineSelector({ variant = 'compact' }: TargetEngineSelect
               aria-checked={selected}
               onClick={() => setExportTarget(id)}
               title={`${profile.label} (${profile.rootBoneLabel}, ${profile.unitLabel})`}
-              className={`min-h-[28px] px-1.5 py-1 rounded-md text-[10px] font-semibold transition-all flex items-center justify-between gap-1 ${
+              className={`min-h-[28px] px-1.5 py-1 rounded-md text-[10px] font-semibold transition-all flex items-center justify-center gap-1 ${
                 selected
                   ? TARGET_ACCENT[id]
-                  : profile.supported
-                    ? 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70'
-                    : 'text-zinc-500 opacity-75 hover:text-zinc-300 hover:bg-zinc-800/50'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70'
               }`}
             >
               <span className="truncate">{profile.shortLabel}</span>
-              {!profile.supported && (
-                <span className="text-[8px] uppercase tracking-wider px-1 py-0.2 rounded bg-zinc-800/80 text-zinc-400 flex-shrink-0">
-                  Empty
-                </span>
-              )}
             </button>
           );
         })}

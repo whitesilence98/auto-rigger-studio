@@ -18,12 +18,13 @@ import type { FitResult } from '@/lib/rigger/templateFitter';
 import type { WeightSource } from '@/lib/rigger/exportRiggedGlb';
 import { cloneRestFitResult } from '@/lib/rigger/exportRiggedGlb';
 import {
+  ANIMATION_CATEGORIES,
   captureRestPose,
   driveTestAnimation,
   getGlbAnimationDuration,
-  preloadGlbAnimations,
   type TestAnimationMode,
 } from '@/lib/rigger/testAnimations';
+import { loadGlbAnimation, type GlbLocomotionId } from '@/lib/animations/retargetGlbAnimation';
 import {
   getEngineProfile,
   mapBoneNameForTarget,
@@ -39,7 +40,7 @@ const FBX_TIME_PER_SEC = 46_186_158_000;
 const EXPORT_FPS = 30;
 const MAX_EMBEDDED_TEX_SIZE = 2048;
 
-export type FbxAnimationClipOption = 'idle' | 'walk' | 'run';
+export type FbxAnimationClipOption = GlbLocomotionId;
 
 export interface RiggedFbxExportOptions {
   /** Character / root name written inside the FBX scene graph. Default: 'Character'. */
@@ -67,11 +68,24 @@ interface ClipSpec {
   durationSec: number;
 }
 
-const CLIP_SPECS: Record<Exclude<TestAnimationMode, 'tpose'>, ClipSpec> = {
-  idle: { mode: 'idle', name: 'Idle', durationSec: (Math.PI * 2) / 0.7 },
-  walk: { mode: 'walk', name: 'Walk', durationSec: (Math.PI * 2) / 4.2 },
-  run:  { mode: 'run',  name: 'Run',  durationSec: (Math.PI * 2) / 7.5 },
+const PROCEDURAL_FALLBACK_DURATIONS: Partial<Record<FbxAnimationClipOption, number>> = {
+  idle: (Math.PI * 2) / 0.7,
+  walk: (Math.PI * 2) / 4.2,
+  run:  (Math.PI * 2) / 7.5,
 };
+
+const CLIP_LABEL_MAP: Record<string, string> = Object.fromEntries(
+  ANIMATION_CATEGORIES.flatMap((cat) => cat.items.map((item) => [item.id, item.label])),
+);
+
+function getClipSpec(mode: FbxAnimationClipOption): ClipSpec {
+  const rawLabel = CLIP_LABEL_MAP[mode] ?? (mode.charAt(0).toUpperCase() + mode.slice(1));
+  return {
+    mode,
+    name: sanitizeFbxName(rawLabel, mode),
+    durationSec: PROCEDURAL_FALLBACK_DURATIONS[mode] ?? 1.5,
+  };
+}
 
 interface ExtractedTexture {
   name: string;
@@ -261,7 +275,7 @@ function bakeTakes(
   const takes: BakedTake[] = [];
 
   for (const mode of modes) {
-    const baseSpec = CLIP_SPECS[mode];
+    const baseSpec = getClipSpec(mode);
     const durationSec = getGlbAnimationDuration(mode) ?? baseSpec.durationSec;
     const numSteps = Math.max(12, Math.round(durationSec * EXPORT_FPS));
     const frameTimes: number[] = [];
@@ -1025,7 +1039,7 @@ Connections:  {`);
 
   const tag = profile.fbxSuffixTag;
   const suffix = doAnim
-    ? (animOption === 'all' ? `_${tag}_anim.fbx` : `_${tag}_${animOption}.fbx`)
+    ? (animClips.length === 1 ? `_${tag}_${animClips[0]}.fbx` : `_${tag}_${animClips.length}clips.fbx`)
     : `_${tag}_skeleton.fbx`;
   return {
     text: out.join('\n') + '\n',
@@ -1059,7 +1073,8 @@ export async function exportRiggedFbx(
   options: RiggedFbxExportOptions = {},
 ): Promise<FbxExportResult> {
   if (options.includeAnimation) {
-    await preloadGlbAnimations();
+    const clipsToLoad: FbxAnimationClipOption[] = options.animationClips?.length ? options.animationClips : ['walk'];
+    await Promise.all(clipsToLoad.map((id) => loadGlbAnimation(id)));
   }
   const { text, filename, clipNames } = buildRiggedFbxString(
     geometry,

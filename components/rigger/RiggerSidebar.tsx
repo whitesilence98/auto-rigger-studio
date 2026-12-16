@@ -12,7 +12,6 @@ import {
 } from '@/lib/rigger/vrmSkeleton';
 import { LANDMARK_META, getLandmarkMeta } from '@/components/rigger/LandmarkEditor';
 import { ExportPanel } from '@/components/rigger/ExportPanel';
-import { TargetEngineSelector } from '@/components/rigger/TargetEngineSelector';
 import { getEngineProfile } from '@/lib/rigger/engineProfiles';
 import { fitSkeletonToLandmarks, estimateLandmarksFromBounds, validateLandmarks } from '@/lib/rigger/templateFitter';
 import { fitQuadrupedSkeletonToLandmarks } from '@/lib/rigger/quadrupedFitter';
@@ -575,8 +574,6 @@ export function RiggerSidebar() {
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
                   3 · Rig Options
                 </span>
-
-                <TargetEngineSelector variant="compact" />
 
                 <div className="border-t border-zinc-800 pt-2 flex flex-col gap-1.5">
                   <div className="flex flex-col gap-1">

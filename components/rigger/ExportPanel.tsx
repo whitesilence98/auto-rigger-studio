@@ -9,14 +9,7 @@ import { getEngineProfile } from '@/lib/rigger/engineProfiles';
 import { TargetEngineSelector } from '@/components/rigger/TargetEngineSelector';
 import { packGeometryAndMaterialsIntoAtlas, isDefaultPackableMaterial } from '@/lib/export/skinAtlasPacker';
 import { isVrmBoneName } from '@/lib/rigger/vrmSkeleton';
-import type { TestAnimationMode } from '@/lib/rigger/testAnimations';
-
-const EXTRA_KINEMIQ_MODES: TestAnimationMode[] = [
-  'dance', 'interact', 'pickUp', 'sitDown', 'standUp', 'blockSword', 'deathFall', 'dodgeRoll',
-  'idleFolded', 'idleRelaxed', 'idleSitting', 'idleTalking', 'idleSword', 'idleZombie',
-  'jumpAir', 'jumpLanding', 'jumpTakeOff', 'climb', 'jogForward', 'sprint', 'zombieScratch',
-  'walkCarrying', 'walkCrouched', 'walkFormal', 'walkForward', 'walkZombie',
-];
+import { ANIMATION_CATEGORIES, type TestAnimationMode } from '@/lib/rigger/testAnimations';
 
 function stripVertexColors(mat: THREE.Material): THREE.Material {
   const cloned = mat.clone();
@@ -113,8 +106,9 @@ export function ExportPanel() {
   const weights = smoothWeights || rawWeights;
 
   const [animClips, setAnimClips] = useState<FbxAnimationClipOption[]>(() =>
-    testAnimation === 'tpose' ? ['walk'] : [testAnimation],
+    testAnimation === 'tpose' || testAnimation === 'photo' ? ['walk'] : [testAnimation],
   );
+  const [fbxCategory, setFbxCategory] = useState<string>(ANIMATION_CATEGORIES[0]!.label);
   const [busyAction, setBusyAction] = useState<'glb' | 'fbx-skel' | 'fbx-anim' | 'atlas-glb' | 'atlas-fbx' | 'static-glb' | null>(null);
   const [lastGlbSummary, setLastGlbSummary] = useState<string | null>(null);
   const [lastFbxSkelInfo, setLastFbxSkelInfo] = useState<string | null>(null);
@@ -385,27 +379,60 @@ export function ExportPanel() {
           {activeProfile.badgeText} · 30 FPS
         </span>
       </div>
-      <div className="grid grid-cols-3 gap-1">
-        {([
-          ['idle', 'Idle'],
-          ['walk', 'Walk'],
-          ['run',  'Run'],
-        ] as [FbxAnimationClipOption, string][]).map(([val, label]) => (
-          <button
-            key={val}
-            type="button"
-            onClick={() => handleToggleAnimClip(val)}
-            className={`min-h-[26px] py-1 text-[10px] font-semibold rounded-lg border transition-all ${
-              animClips.includes(val)
-                ? 'border-purple-400 bg-purple-950/60 text-purple-200'
-                : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="flex items-center justify-between gap-1.5">
+        <select
+          aria-label="Filter export animation category"
+          value={fbxCategory}
+          onChange={(e) => setFbxCategory(e.target.value)}
+          className="flex-1 min-h-[26px] bg-zinc-900 border border-zinc-700/80 rounded-lg px-2 text-[10px] text-zinc-200 focus:outline-none focus:border-purple-400"
+        >
+          {ANIMATION_CATEGORIES.map((cat) => (
+            <option key={cat.label} value={cat.label}>{cat.label}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          onClick={() => {
+            const cat = ANIMATION_CATEGORIES.find((c) => c.label === fbxCategory);
+            if (!cat) return;
+            const catIds = cat.items
+              .map((i) => i.id)
+              .filter((id): id is FbxAnimationClipOption => id !== 'tpose' && id !== 'photo');
+            setAnimClips((prev) => Array.from(new Set([...prev, ...catIds])));
+          }}
+          className="min-h-[26px] px-2 rounded-lg border border-zinc-700 bg-zinc-900 text-[9px] font-semibold text-zinc-300 hover:text-white hover:border-purple-400/60 transition-colors"
+        >
+          + All
+        </button>
+        <button
+          type="button"
+          onClick={() => setAnimClips(['walk'])}
+          className="min-h-[26px] px-2 rounded-lg border border-zinc-800 bg-zinc-900 text-[9px] font-semibold text-zinc-400 hover:text-zinc-200 transition-colors"
+        >
+          Reset
+        </button>
       </div>
-      <p className="text-[9px] text-zinc-500 -mt-1">Tap to select multiple &mdash; each becomes a separate take in the FBX.</p>
+      <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto pr-0.5">
+        {(ANIMATION_CATEGORIES.find((c) => c.label === fbxCategory)?.items ?? [])
+          .filter((item): item is { id: FbxAnimationClipOption; label: string } => item.id !== 'tpose' && item.id !== 'photo')
+          .map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => handleToggleAnimClip(id)}
+              className={`min-h-[24px] px-2 py-0.5 text-[10px] font-semibold rounded-md border transition-all ${
+                animClips.includes(id)
+                  ? 'border-purple-400 bg-purple-950/60 text-purple-200'
+                  : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+      </div>
+      <p className="text-[9px] text-zinc-500 -mt-0.5">
+        {animClips.length} clip{animClips.length === 1 ? '' : 's'} selected &mdash; each becomes a separate take in the FBX.
+      </p>
       <button
         type="button"
         disabled={busyAction !== null}
@@ -415,7 +442,9 @@ export function ExportPanel() {
         <span>
           {busyAction === 'fbx-anim'
             ? '⏳ Baking Animation FBX…'
-            : `⬇ Download ${activeProfile.shortLabel} FBX + ${animClips.map((c) => c.charAt(0).toUpperCase() + c.slice(1)).join(' + ')}`}
+            : animClips.length === 1
+              ? `⬇ Download ${activeProfile.shortLabel} FBX + ${animClips[0]!.charAt(0).toUpperCase() + animClips[0]!.slice(1)}`
+              : `⬇ Download ${activeProfile.shortLabel} FBX + ${animClips.length} Clips`}
         </span>
       </button>
       {lastFbxAnimInfo && (
@@ -516,7 +545,7 @@ export function ExportPanel() {
         <div className="flex flex-col gap-1.5 border-t border-zinc-800 pt-2">
           <span className="text-[10px] text-zinc-400 uppercase tracking-wider">Viewport Preview</span>
           <div className="grid grid-cols-4 gap-1">
-            {(['tpose', 'idle', 'walk', 'run', 'greeting', 'jump', 'wave', 'clap'] as TestAnimationMode[]).map((mode) => (
+            {(['tpose', 'idle', 'walk', 'run'] as TestAnimationMode[]).map((mode) => (
               <button
                 key={mode}
                 type="button"
@@ -531,30 +560,19 @@ export function ExportPanel() {
               </button>
             ))}
           </div>
-          <div className="grid grid-cols-5 gap-1">
-            {(['crouch', 'jab', 'cross', 'hook', 'hitHead', 'hitChest', 'knockback', 'getUp', 'slash'] as TestAnimationMode[]).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setTestAnimation(mode)}
-                className={`min-h-[24px] py-1 text-[9px] font-semibold rounded-lg border transition-all ${
-                  testAnimation === mode
-                    ? 'border-sky-400 bg-sky-950/50 text-sky-200'
-                    : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {mode}
-              </button>
-            ))}
-          </div>
           <select
-            value={EXTRA_KINEMIQ_MODES.includes(testAnimation) ? testAnimation : ''}
+            aria-label="Select preview animation"
+            value={testAnimation === 'photo' ? '' : testAnimation}
             onChange={(e) => e.target.value && setTestAnimation(e.target.value as TestAnimationMode)}
-            className="min-h-[26px] bg-zinc-800 border border-zinc-700 rounded-lg px-2 text-[10px] text-zinc-200 focus:outline-none focus:border-sky-500"
+            className="min-h-[28px] bg-zinc-800 border border-zinc-700 rounded-lg px-2 text-[10px] text-zinc-200 focus:outline-none focus:border-sky-500"
           >
-            <option value="">More clips (KinemIQ pack)&hellip;</option>
-            {EXTRA_KINEMIQ_MODES.map((mode) => (
-              <option key={mode} value={mode}>{mode}</option>
+            {testAnimation === 'photo' && <option value="">Photo Pose</option>}
+            {ANIMATION_CATEGORIES.map((cat) => (
+              <optgroup key={cat.label} label={cat.label}>
+                {cat.items.map((item) => (
+                  <option key={item.id} value={item.id}>{item.label}</option>
+                ))}
+              </optgroup>
             ))}
           </select>
           <div className="grid grid-cols-2 gap-1.5 mt-0.5">

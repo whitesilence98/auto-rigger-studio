@@ -487,7 +487,7 @@ const DEFAULT_STATE: RiggerStateData = {
   requiredBonesOnly: false,
   includeSecondaryBones: false,
   visibilityGating: true,
-  weightMethod: 'euclidean',
+  weightMethod: 'geodesic-voxel',
   voxelResolution: 64,
   weightPaintMode: false,
   paintBrushMode: 'add',

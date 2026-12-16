@@ -27,6 +27,7 @@ import {
   driveTestAnimation,
   captureRestPose,
   preloadGlbAnimations,
+  ANIMATION_CATEGORIES,
   type TestAnimationMode,
 } from '@/lib/rigger/testAnimations';
 import {
@@ -1420,7 +1421,7 @@ export function RiggerCanvas() {
           <div className="pointer-events-auto bg-zinc-900/95 border border-zinc-700/80 backdrop-blur-md rounded-2xl shadow-2xl px-3 py-2 flex flex-wrap items-center justify-center gap-2">
             {/* Test animation bar */}
             <div className="flex items-center gap-1 bg-zinc-950/70 p-1 rounded-xl border border-zinc-800">
-              {(rigTemplate === 'quadruped' ? (['tpose'] as const) : (['tpose', 'idle', 'walk', 'run', 'greeting', 'jump', 'wave', 'clap'] as const)).map((mode) => (
+              {(rigTemplate === 'quadruped' ? (['tpose'] as const) : (['tpose', 'idle', 'walk', 'run'] as const)).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -1434,6 +1435,23 @@ export function RiggerCanvas() {
                   {mode === 'tpose' ? 'T-Pose' : mode.charAt(0).toUpperCase() + mode.slice(1)}
                 </button>
               ))}
+              {rigTemplate !== 'quadruped' && (
+                <select
+                  aria-label="Select animation clip"
+                  value={testAnimation === 'photo' ? '' : testAnimation}
+                  onChange={(e) => e.target.value && setTestAnimation(e.target.value as TestAnimationMode)}
+                  className="min-h-[28px] bg-zinc-900 border border-zinc-700/80 rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-200 focus:outline-none focus:border-sky-500"
+                >
+                  {testAnimation === 'photo' && <option value="">Photo Pose</option>}
+                  {ANIMATION_CATEGORIES.map((cat) => (
+                    <optgroup key={cat.label} label={cat.label}>
+                      {cat.items.map((item) => (
+                        <option key={item.id} value={item.id}>{item.label}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              )}
             </div>
 
             <div className="hidden sm:block h-5 w-px bg-zinc-700" />

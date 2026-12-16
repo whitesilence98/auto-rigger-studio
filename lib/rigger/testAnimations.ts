@@ -37,6 +37,82 @@ export type TestAnimationMode =
   | 'jumpAir' | 'jumpLanding' | 'jumpTakeOff' | 'climb' | 'jogForward' | 'sprint' | 'zombieScratch'
   | 'walkCarrying' | 'walkCrouched' | 'walkFormal' | 'walkForward' | 'walkZombie';
 
+export interface AnimationCategory {
+  label: string;
+  items: ReadonlyArray<{ id: TestAnimationMode; label: string }>;
+}
+
+export const ANIMATION_CATEGORIES: readonly AnimationCategory[] = [
+  {
+    label: 'Core & Locomotion',
+    items: [
+      { id: 'tpose', label: 'T-Pose' },
+      { id: 'idle', label: 'Idle' },
+      { id: 'walk', label: 'Walk' },
+      { id: 'run', label: 'Run' },
+      { id: 'jogForward', label: 'Jog Forward' },
+      { id: 'sprint', label: 'Sprint' },
+      { id: 'walkForward', label: 'Walk Forward (UE)' },
+      { id: 'walkCrouched', label: 'Walk Crouched' },
+      { id: 'walkCarrying', label: 'Walk Carrying' },
+      { id: 'walkFormal', label: 'Walk Formal' },
+      { id: 'walkZombie', label: 'Walk Zombie' },
+    ],
+  },
+  {
+    label: 'Combat & Hit Reactions',
+    items: [
+      { id: 'jab', label: 'Punch Jab' },
+      { id: 'cross', label: 'Punch Cross' },
+      { id: 'hook', label: 'Punch Hook' },
+      { id: 'slash', label: 'Sword Slash' },
+      { id: 'blockSword', label: 'Sword Block' },
+      { id: 'dodgeRoll', label: 'Dodge Roll' },
+      { id: 'hitHead', label: 'Hit Head' },
+      { id: 'hitChest', label: 'Hit Chest' },
+      { id: 'knockback', label: 'Hit Knockback' },
+      { id: 'deathFall', label: 'Death Fall' },
+      { id: 'getUp', label: 'Get Up' },
+      { id: 'zombieScratch', label: 'Zombie Scratch' },
+    ],
+  },
+  {
+    label: 'Jump & Crouch',
+    items: [
+      { id: 'crouch', label: 'Crouch Idle' },
+      { id: 'jump', label: 'Jump (VRMA)' },
+      { id: 'jumpTakeOff', label: 'Jump Take-Off' },
+      { id: 'jumpAir', label: 'Jump Air' },
+      { id: 'jumpLanding', label: 'Jump Landing' },
+      { id: 'climb', label: 'Climb 1m' },
+    ],
+  },
+  {
+    label: 'Idle & Emotes',
+    items: [
+      { id: 'greeting', label: 'Greeting' },
+      { id: 'wave', label: 'Wave' },
+      { id: 'clap', label: 'Clap' },
+      { id: 'dance', label: 'Dance' },
+      { id: 'idleRelaxed', label: 'Idle Relaxed' },
+      { id: 'idleFolded', label: 'Idle Arms Folded' },
+      { id: 'idleSitting', label: 'Idle Sitting' },
+      { id: 'idleTalking', label: 'Idle Talking' },
+      { id: 'idleSword', label: 'Idle Sword' },
+      { id: 'idleZombie', label: 'Idle Zombie' },
+    ],
+  },
+  {
+    label: 'Actions',
+    items: [
+      { id: 'interact', label: 'Interact' },
+      { id: 'pickUp', label: 'Pick Up' },
+      { id: 'sitDown', label: 'Sit Down' },
+      { id: 'standUp', label: 'Stand Up' },
+    ],
+  },
+];
+
 /** Modes played back verbatim from a loaded GLB/VRMA clip (see `applyGlbTestAnimation`); hold rest pose while loading. */
 const GLB_PLAYBACK_MODES = new Set<TestAnimationMode>([
   'greeting', 'jump', 'wave', 'clap',

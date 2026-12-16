@@ -175,6 +175,64 @@ function applySmooth(
 }
 
 /**
+ * Surface-locked vertex query: starts at the vertex closest to `(px, py, pz)`
+ * and BFS-walks `adjacency` edges while staying within `radius`. Prevents the
+ * brush from bleeding across air gaps or into separate mesh islands.
+ */
+function queryConnectedVerticesInRadius(
+  vertexGrid: VertexGrid,
+  px: number,
+  py: number,
+  pz: number,
+  radius: number,
+  adjacency: Adjacency,
+): number[] {
+  const candidates = queryVerticesInRadius(vertexGrid, px, py, pz, radius);
+  if (candidates.length === 0) return candidates;
+
+  const pos = vertexGrid.positions;
+  const radiusSq = radius * radius;
+
+  // Pick closest vertex to the brush hit point as the surface seed
+  let seed = candidates[0]!;
+  let bestDistSq = Infinity;
+  for (const vi of candidates) {
+    const ox = pos[vi * 3]! - px;
+    const oy = pos[vi * 3 + 1]! - py;
+    const oz = pos[vi * 3 + 2]! - pz;
+    const dSq = ox * ox + oy * oy + oz * oz;
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      seed = vi;
+    }
+  }
+
+  const visited = new Set<number>([seed]);
+  const queue: number[] = [seed];
+  const { offsets, data } = adjacency;
+
+  for (let head = 0; head < queue.length; head++) {
+    const u = queue[head]!;
+    const start = offsets[u];
+    const end = offsets[u + 1];
+    if (start === undefined || end === undefined) continue;
+    for (let i = start; i < end; i++) {
+      const nb = data[i]!;
+      if (visited.has(nb)) continue;
+      const ox = pos[nb * 3]! - px;
+      const oy = pos[nb * 3 + 1]! - py;
+      const oz = pos[nb * 3 + 2]! - pz;
+      if (ox * ox + oy * oy + oz * oz <= radiusSq) {
+        visited.add(nb);
+        queue.push(nb);
+      }
+    }
+  }
+
+  return queue;
+}
+
+/**
  * Applies one brush sample at `point` (world space) to `weights` in place.
  * Returns the set of vertex indices that were touched, for targeted
  * buffer/heatmap patching by the caller.
@@ -190,7 +248,9 @@ export function applyPaintAtPoint(
   const radiusSq = stroke.radius * stroke.radius;
 
   const paintOne = (px: number, py: number, pz: number, boneIndex: number) => {
-    const verts = queryVerticesInRadius(vertexGrid, px, py, pz, stroke.radius);
+    const verts = adjacency
+      ? queryConnectedVerticesInRadius(vertexGrid, px, py, pz, stroke.radius, adjacency)
+      : queryVerticesInRadius(vertexGrid, px, py, pz, stroke.radius);
     for (const vi of verts) {
       const ox = vertexGrid.positions[vi * 3]! - px;
       const oy = vertexGrid.positions[vi * 3 + 1]! - py;
